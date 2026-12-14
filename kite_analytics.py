@@ -1040,6 +1040,7 @@ def format_price_ladder_summary_html(
     momentum_context_by_symbol: dict[str, str] | None = None,
     early_entry_labels: dict[str, list[str]] | None = None,
     notes_by_symbol: dict[str, list[str]] | None = None,
+    review_status_by_symbol: dict[str, str] | None = None,
     show_positions: bool = False,
     mtf_symbols: set[str] | None = None,
     exited_symbols: set[str] | None = None,
@@ -1058,6 +1059,7 @@ def format_price_ladder_summary_html(
             momentum_context_by_symbol=momentum_context_by_symbol,
             early_entry_labels=early_entry_labels,
             notes_by_symbol=notes_by_symbol,
+            review_status_by_symbol=review_status_by_symbol,
             mtf_symbols=mtf_symbols,
             exited_symbols=exited_symbols,
         )
@@ -1179,6 +1181,7 @@ def _format_symbol_color_summary(
     momentum_context_by_symbol: dict[str, str] | None = None,
     early_entry_labels: dict[str, list[str]] | None = None,
     notes_by_symbol: dict[str, list[str]] | None = None,
+    review_status_by_symbol: dict[str, str] | None = None,
     mtf_symbols: set[str] | None = None,
     exited_symbols: set[str] | None = None,
 ) -> str:
@@ -1204,6 +1207,7 @@ def _format_symbol_color_summary(
                 momentum_context_by_symbol,
                 early_entry_labels,
                 notes_by_symbol,
+                review_status_by_symbol,
                 mtf_symbols,
                 exited_symbols,
             )
@@ -1249,6 +1253,7 @@ def _format_summary_symbols_with_positions(
     momentum_context_by_symbol: dict[str, str] | None = None,
     early_entry_labels: dict[str, list[str]] | None = None,
     notes_by_symbol: dict[str, list[str]] | None = None,
+    review_status_by_symbol: dict[str, str] | None = None,
     mtf_symbols: set[str] | None = None,
     exited_symbols: set[str] | None = None,
 ) -> str:
@@ -1274,6 +1279,16 @@ def _format_summary_symbols_with_positions(
         str(symbol).strip().upper(): [" ".join(str(note).split()) for note in notes if str(note).strip()]
         for symbol, notes in (notes_by_symbol or {}).items()
         if str(symbol).strip()
+    }
+    review_status_colors = {
+        "fresh": "#22c55e",
+        "watch": "#f59e0b",
+        "overdue": "#ef4444",
+    }
+    normalized_review_colors = {
+        str(symbol).strip().upper(): review_status_colors[status]
+        for symbol, status in (review_status_by_symbol or {}).items()
+        if str(symbol).strip() and status in review_status_colors
     }
     normalized_early_entry_labels = {
         str(symbol).strip().upper(): [str(label).strip() for label in labels if str(label).strip()]
@@ -1347,9 +1362,19 @@ def _format_summary_symbols_with_positions(
             else ""
         )
         note_parts = normalized_notes.get(symbol_key, [])
+        review_color = normalized_review_colors.get(symbol_key)
+        formatted_notes = []
+        for note in note_parts:
+            if review_color and note.startswith("Reviewed: "):
+                review_date = escape(note.removeprefix("Reviewed: ").strip())
+                formatted_notes.append(
+                    f"Reviewed: <span style='color:{review_color};'>{review_date}</span>"
+                )
+            else:
+                formatted_notes.append(escape(note))
         notes_html = (
             "<div style='color:#94A3B8;font-size:0.7rem;font-weight:400;line-height:1.25;"
-            f"white-space:normal;overflow-wrap:anywhere;'>{' | '.join(escape(note) for note in note_parts)}</div>"
+            f"white-space:normal;overflow-wrap:anywhere;'>{' | '.join(formatted_notes)}</div>"
             if note_parts
             else ""
         )

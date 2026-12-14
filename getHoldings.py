@@ -27,7 +27,7 @@ from momentum_early_entry import calculate_early_entry_frame
 from momentum_score import calculate_momentum_scores_from_kite
 from portfolio_terminal_component import render_calculators_terminal, render_portfolio_terminal
 from setAlerts import render_alerts_tab
-from stock_memory_cards import _merge_stock_notes, render_stock_memory_card
+from stock_memory_cards import _merge_stock_notes, _research_age_class, render_stock_memory_card
 from top_gainers_losers import (
     build_day_movers_summary,
     build_portfolio_day_movers_summary,
@@ -1607,6 +1607,7 @@ def _render_price_ladder_summary_card(
     momentum_context_by_symbol: dict[str, str] | None = None,
     early_entry_labels: dict[str, list[str]] | None = None,
     notes_by_symbol: dict[str, list[str]] | None = None,
+    review_status_by_symbol: dict[str, str] | None = None,
     show_positions: bool = False,
     mtf_symbols: set[str] | None = None,
     exited_symbols: set[str] | None = None,
@@ -1619,6 +1620,7 @@ def _render_price_ladder_summary_card(
         momentum_context_by_symbol=momentum_context_by_symbol,
         early_entry_labels=early_entry_labels,
         notes_by_symbol=notes_by_symbol,
+        review_status_by_symbol=review_status_by_symbol,
         show_positions=show_positions,
         mtf_symbols=mtf_symbols,
         exited_symbols=exited_symbols,
@@ -1632,12 +1634,15 @@ def _render_price_ladder_summary_card(
     )
 
 
-def _stock_notes_by_symbol(momentum_df: pd.DataFrame) -> dict[str, list[str]]:
+def _stock_note_summary_by_symbol(
+    momentum_df: pd.DataFrame,
+) -> tuple[dict[str, list[str]], dict[str, str]]:
     if momentum_df.empty or "ticker" not in momentum_df.columns:
-        return {}
+        return {}, {}
 
     notes_df = _merge_stock_notes(momentum_df)
     notes_by_symbol: dict[str, list[str]] = {}
+    review_status_by_symbol: dict[str, str] = {}
     for _, row in notes_df.iterrows():
         symbol = str(row.get("ticker") or row.get("symbol") or "").strip().upper()
         notes = [
@@ -1648,9 +1653,10 @@ def _stock_notes_by_symbol(momentum_df: pd.DataFrame) -> dict[str, list[str]]:
         review_date = row.get("last_reviewed_date")
         if notes and pd.notna(review_date) and str(review_date).strip():
             notes.append(f"Reviewed: {' '.join(str(review_date).split())}")
+            review_status_by_symbol[symbol] = _research_age_class(row.get("research_age_days"))
         if symbol and notes:
             notes_by_symbol[symbol] = notes
-    return notes_by_symbol
+    return notes_by_symbol, review_status_by_symbol
 
 
 def _render_holdings_momentum_summary(
@@ -1727,13 +1733,15 @@ def _render_holdings_analytics_tab(kite_holdings_df: pd.DataFrame | None) -> Non
         )
 
     _render_holdings_momentum_summary(momentum_df, day_movers_df, mtf_symbol_set, exited_symbols)
+    stock_notes_by_symbol, review_status_by_symbol = _stock_note_summary_by_symbol(momentum_df)
     _render_price_ladder_summary_card(
         sorted_dashboard_df,
         highlight_symbols=price_ladder_highlight_symbols,
         momentum_labels=_momentum_label_by_symbol(momentum_df),
         momentum_context_by_symbol=_momentum_context_by_symbol(momentum_df),
         early_entry_labels=early_entry_labels,
-        notes_by_symbol=_stock_notes_by_symbol(momentum_df),
+        notes_by_symbol=stock_notes_by_symbol,
+        review_status_by_symbol=review_status_by_symbol,
         show_positions=True,
         mtf_symbols=mtf_symbol_set,
         exited_symbols=exited_symbols,
@@ -2658,6 +2666,7 @@ if selected_main_tab == "Historic Data":
             )
             st.caption(f"{len(filtered_dashboard_df.columns)} of {len(sorted_dashboard_df.columns)} stocks")
 
+            stock_notes_by_symbol, review_status_by_symbol = _stock_note_summary_by_symbol(momentum_df)
             _render_price_ladder_summary_card(
                 filtered_dashboard_df,
                 highlight_symbols=historic_ladder_highlight_symbols,
@@ -2665,7 +2674,8 @@ if selected_main_tab == "Historic Data":
                 momentum_labels=_momentum_label_by_symbol(momentum_df),
                 momentum_context_by_symbol=_momentum_context_by_symbol(momentum_df),
                 early_entry_labels=early_entry_labels,
-                notes_by_symbol=_stock_notes_by_symbol(momentum_df),
+                notes_by_symbol=stock_notes_by_symbol,
+                review_status_by_symbol=review_status_by_symbol,
                 show_positions=True,
             )
 

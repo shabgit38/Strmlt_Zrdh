@@ -137,6 +137,21 @@ class HistoricalDataTests(unittest.TestCase):
         self.assertIn("NIFTY METAL, NIFTY INFRA</span>", summary)
         self.assertIn("RANGE &gt;= 25 and &lt; 50</div>", summary)
 
+    def test_price_ladder_summary_colors_review_date_by_review_status(self):
+        dashboard = pd.DataFrame({"RELIANCE": ["Rng:40%"]})
+
+        summary = format_price_ladder_summary_html(
+            dashboard,
+            notes_by_symbol={"RELIANCE": ["Reviewed: 2026-11-26"]},
+            review_status_by_symbol={"RELIANCE": "fresh"},
+            show_positions=True,
+        )
+
+        self.assertIn(
+            "Reviewed: <span style='color:#22c55e;'>2026-11-26</span>",
+            summary,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

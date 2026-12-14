@@ -25,6 +25,28 @@ export function PositionLineChart({ points = [] }: PositionLineChartProps) {
 
   if (points.length === 0) return null;
 
+  const currentPoint = points.find(
+    (point) => point.label === "LTP" || point.label === "Latest Close",
+  );
+  const monthlyPoints = points.filter((point) => /^[136]M (High|Low)$/.test(point.label));
+  const nearestMonthlyLabels = new Set<string>();
+  if (currentPoint) {
+    const nearestAbove = monthlyPoints
+      .filter((point) => point.value >= currentPoint.value)
+      .reduce<PositionChartPoint | undefined>(
+        (nearest, point) => (!nearest || point.value < nearest.value ? point : nearest),
+        undefined,
+      );
+    const nearestBelow = monthlyPoints
+      .filter((point) => point.value <= currentPoint.value)
+      .reduce<PositionChartPoint | undefined>(
+        (nearest, point) => (!nearest || point.value > nearest.value ? point : nearest),
+        undefined,
+      );
+    if (nearestAbove) nearestMonthlyLabels.add(nearestAbove.label);
+    if (nearestBelow) nearestMonthlyLabels.add(nearestBelow.label);
+  }
+
   return (
     <div
       ref={chartRef}
@@ -42,13 +64,13 @@ export function PositionLineChart({ points = [] }: PositionLineChartProps) {
               )
             : null;
           const distanceValue = point.distance ? Number(point.distance.replace("%", "")) : 0;
-          const color = current
+          const distanceColor =
+            distanceValue > 0 ? "#7DCE9B" : distanceValue < 0 ? "#BE123C" : "#64748B";
+          const markerColor = current
             ? "#FFB15C"
-            : distanceValue > 0
-              ? "#7DCE9B"
-              : distanceValue < 0
-                ? "#BE123C"
-                : "#64748B";
+            : nearestMonthlyLabels.has(point.label)
+              ? "#38BDF8"
+              : distanceColor;
 
           return (
             <div
@@ -67,12 +89,12 @@ export function PositionLineChart({ points = [] }: PositionLineChartProps) {
               </span>
               <span className="flex w-full items-center">
                 <span className={`h-0.5 flex-1 ${index === 0 ? "bg-transparent" : "bg-terminal-muted/60"}`} />
-                <span className="h-1.5 w-1.5 flex-none rounded-full border" style={{ backgroundColor: color }} />
+                <span className="h-1.5 w-1.5 flex-none rounded-full border" style={{ backgroundColor: markerColor }} />
                 <span className={`h-0.5 flex-1 ${index === points.length - 1 ? "bg-transparent" : "bg-terminal-muted/60"}`} />
               </span>
               <span className="grid text-[10px] leading-none">
-                <span className="font-bold" style={{ color }}>{formatPrice(point.value)}</span>
-                <span className="mt-0.5 font-bold" style={{ color }}>{point.distance ?? "\u00a0"}</span>
+                <span className="font-bold" style={{ color: markerColor }}>{formatPrice(point.value)}</span>
+                <span className="mt-0.5 font-bold" style={{ color: distanceColor }}>{point.distance ?? "\u00a0"}</span>
               </span>
             </div>
           );
