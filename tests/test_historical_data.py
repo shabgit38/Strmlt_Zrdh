@@ -137,6 +137,40 @@ class HistoricalDataTests(unittest.TestCase):
         self.assertIn("NIFTY METAL, NIFTY INFRA</span>", summary)
         self.assertIn("RANGE &gt;= 25 and &lt; 50</div>", summary)
 
+    def test_price_ladder_summary_displays_loaded_returns_below_position_chart(self):
+        dashboard = pd.DataFrame(
+            {"RELIANCE": ["Rng:50% [100]", "Position: LTP 100 | EMA20 +10.0% 90"]}
+        )
+        returns_df = pd.DataFrame(
+            [
+                {
+                    "Ticker": " reliance ",
+                    "1W Return %": 4.56,
+                    "1M Return %": -2.0,
+                    "3M Return %": None,
+                    "6M Return %": 0.0,
+                    "1Y Return %": 8.25,
+                    "YTD Return %": 1.12,
+                }
+            ]
+        )
+
+        summary = format_price_ladder_summary_html(
+            dashboard,
+            returns_df=returns_df,
+            show_positions=True,
+        )
+
+        self.assertIn("data-position-chart='true'", summary)
+        self.assertIn("data-position-returns='true'", summary)
+        self.assertLess(summary.index("data-position-chart='true'"), summary.index("data-position-returns='true'"))
+        self.assertIn("1W <span", summary)
+        self.assertIn("+4.6%", summary)
+        self.assertIn("-2.0%", summary)
+        self.assertIn("6M <span", summary)
+        self.assertIn("+0.0%", summary)
+        self.assertIn("YTD <span", summary)
+
     def test_price_ladder_summary_colors_review_date_by_review_status(self):
         dashboard = pd.DataFrame({"RELIANCE": ["Rng:40%"]})
 

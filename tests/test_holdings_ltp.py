@@ -116,6 +116,22 @@ class HoldingsLtpTests(unittest.TestCase):
         self.assertEqual(updated.loc[0, "last_price"], 0.0)
         self.assertEqual(missing, ["BIRET-RR"])
 
+    def test_empty_live_ltp_response_reports_all_holdings_missing(self):
+        holdings = pd.DataFrame(
+            [
+                {"tradingsymbol": "RELIANCE", "last_price": 100.0},
+                {"tradingsymbol": "INFY", "last_price": 200.0},
+            ]
+        )
+
+        updated, missing = _apply_live_ltp_to_holdings(
+            holdings,
+            pd.DataFrame(columns=["Symbol", "LTP"]),
+        )
+
+        pd.testing.assert_frame_equal(updated, holdings)
+        self.assertEqual(missing, ["INFY", "RELIANCE"])
+
     def test_token_resolution_uses_exact_symbol_and_exchange(self):
         instruments = pd.DataFrame(
             [

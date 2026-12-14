@@ -179,8 +179,18 @@ def fetch_live_ltp_by_symbol(
 def _apply_live_ltp_to_holdings(
     holdings_df: pd.DataFrame, ltp_df: pd.DataFrame
 ) -> tuple[pd.DataFrame, list[str]]:
-    if holdings_df.empty or "tradingsymbol" not in holdings_df.columns or ltp_df.empty:
+    if holdings_df.empty or "tradingsymbol" not in holdings_df.columns:
         return holdings_df, []
+
+    if ltp_df.empty:
+        missing_symbols = sorted(
+            {
+                _normalized_symbol_value(symbol)
+                for symbol in holdings_df["tradingsymbol"]
+                if _normalized_symbol_value(symbol)
+            }
+        )
+        return holdings_df, missing_symbols
 
     updated_df = holdings_df.copy()
     symbol_key = updated_df["tradingsymbol"].astype(str).str.strip().str.upper()

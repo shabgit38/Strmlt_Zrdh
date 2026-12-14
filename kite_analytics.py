@@ -1034,6 +1034,7 @@ def display_price_ladder_summary(
 def format_price_ladder_summary_html(
     dashboard_df: pd.DataFrame,
     *,
+    returns_df: pd.DataFrame | None = None,
     highlight_symbols: dict[str, str] | None = None,
     index_symbols: set[str] | None = None,
     momentum_labels: dict[str, str] | None = None,
@@ -1048,11 +1049,13 @@ def format_price_ladder_summary_html(
     if dashboard_df.empty:
         return ""
 
+    returns_by_symbol = _position_returns_by_symbol(returns_df)
     symbol_color_groups = _group_dashboard_symbols_by_range_color(dashboard_df)
     if any(symbol_color_groups.values()):
         return _format_symbol_color_summary(
             symbol_color_groups,
             dashboard_df=dashboard_df if show_positions else None,
+            returns_by_symbol=returns_by_symbol,
             highlight_symbols=highlight_symbols,
             index_symbols=index_symbols,
             momentum_labels=momentum_labels,
@@ -1097,6 +1100,56 @@ def display_historic_returns_frame(
         width="stretch",
         height=_historic_dashboard_height(len(display_df), max_rows=max_rows),
         hide_index=True,
+    )
+
+
+def _position_returns_by_symbol(
+    returns_df: pd.DataFrame | None,
+) -> dict[str, list[tuple[str, float]]]:
+    if returns_df is None or returns_df.empty or "Ticker" not in returns_df.columns:
+        return {}
+
+    periods = [
+        ("1W Return %", "1W"),
+        ("1M Return %", "1M"),
+        ("3M Return %", "3M"),
+        ("6M Return %", "6M"),
+        ("1Y Return %", "1Y"),
+        ("YTD Return %", "YTD"),
+    ]
+    available_periods = [(column, label) for column, label in periods if column in returns_df.columns]
+    returns_by_symbol: dict[str, list[tuple[str, float]]] = {}
+    for _, row in returns_df.iterrows():
+        symbol = str(row.get("Ticker") or "").strip().upper()
+        if not symbol:
+            continue
+        values = []
+        for column, label in available_periods:
+            value = pd.to_numeric(row.get(column), errors="coerce")
+            if pd.notna(value):
+                values.append((label, float(value)))
+        if values:
+            returns_by_symbol[symbol] = values
+    return returns_by_symbol
+
+
+def _format_position_returns_html(returns: list[tuple[str, float]]) -> str:
+    if not returns:
+        return ""
+
+    values_html = []
+    for label, value in returns:
+        color = "#7DCE9B" if value > 0 else "#BE123C" if value < 0 else "#64748B"
+        values_html.append(
+            f"<span style='white-space:nowrap;color:#94A3B8;'>{label} "
+            f"<span style='font-weight:700;color:{color};'>{value:+.1f}%</span></span>"
+        )
+    return (
+        "<span data-position-returns='true' title='Historical return from period start to current LTP' "
+        "style='grid-column:3;display:flex;flex-wrap:wrap;gap:0.2rem 0.55rem;"
+        "margin:0.05rem 0 0.15rem;font-size:0.68rem;line-height:1.15;'>"
+        + "".join(values_html)
+        + "</span>"
     )
 
 
@@ -1175,6 +1228,7 @@ def _format_symbol_color_summary(
     color_groups: dict[str, list[str]],
     *,
     dashboard_df: pd.DataFrame | None = None,
+    returns_by_symbol: dict[str, list[tuple[str, float]]] | None = None,
     highlight_symbols: dict[str, str] | None = None,
     index_symbols: set[str] | None = None,
     momentum_labels: dict[str, str] | None = None,
@@ -1210,6 +1264,7 @@ def _format_symbol_color_summary(
                 review_status_by_symbol,
                 mtf_symbols,
                 exited_symbols,
+                returns_by_symbol,
             )
             range_index_names = ", ".join(
                 escape(str(symbol).strip())
@@ -1256,6 +1311,7 @@ def _format_summary_symbols_with_positions(
     review_status_by_symbol: dict[str, str] | None = None,
     mtf_symbols: set[str] | None = None,
     exited_symbols: set[str] | None = None,
+    returns_by_symbol: dict[str, list[tuple[str, float]]] | None = None,
 ) -> str:
     if not symbols:
         return "-"
@@ -1356,6 +1412,9 @@ def _format_summary_symbols_with_positions(
         )
         position_html = _format_position_summary_html(position) if position else "-"
         position_chart_html = _format_position_line_chart_html(position) if position else ""
+        position_returns_html = _format_position_returns_html(
+            (returns_by_symbol or {}).get(symbol_text.upper(), [])
+        )
         position_text_html = (
             f"<span style='min-width:0;font-weight:600;color:inherit;'>{position_html}</span>"
             if SHOW_PRICE_POSITION_TEXT
@@ -1388,6 +1447,7 @@ def _format_summary_symbols_with_positions(
             + "</span>"
             f"{position_text_html}"
             f"{position_chart_html}"
+            f"{position_returns_html}"
             f"{early_entry_html}"
             + (
                 "<div style='grid-column:2 / -1;margin-top:-0.2rem;padding-left:0.2rem;"
