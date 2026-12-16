@@ -47,6 +47,38 @@ class MixedMtfHoldingsTests(unittest.TestCase):
         self.assertAlmostEqual(snapshot["totals"]["invested"], 21200.0)
         self.assertAlmostEqual(snapshot["totals"]["current"], 22400.0)
 
+    @patch.object(portfolio_streamlit, "_portfolio_component_batches", return_value=[])
+    def test_streamlit_snapshot_adds_historical_returns_to_holding(self, _build_batches):
+        dashboard = pd.DataFrame(
+            {"TATASTEEL": ["Rng:50% [100]", "Position: LTP 160 | EMA20 +10.0% 145"]}
+        )
+        returns = pd.DataFrame(
+            [{
+                "Ticker": " tatasteel ",
+                "1W Return %": 4.56,
+                "1M Return %": -2.0,
+                "6M Return %": 0.0,
+            }]
+        )
+
+        snapshot = portfolio_streamlit.build_portfolio_terminal_snapshot(
+            pd.DataFrame([MIXED_HOLDING]),
+            pd.DataFrame([BREAKDOWN_ROW]),
+            as_of="2026-08-14",
+            dashboard_df=dashboard,
+            returns_df=returns,
+        )
+
+        holding = snapshot["sectors"][0]["holdings"][0]
+        self.assertEqual(
+            holding["positionReturns"],
+            [
+                {"label": "1W", "value": 4.56},
+                {"label": "1M", "value": -2.0},
+                {"label": "6M", "value": 0.0},
+            ],
+        )
+
     def test_streamlit_snapshot_retains_totals_for_mtf_only_portfolio(self):
         mtf_only = {
             **MIXED_HOLDING,

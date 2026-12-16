@@ -1,12 +1,13 @@
 import { useLayoutEffect, useRef } from "react";
-import type { PositionChartPoint } from "../types";
+import type { PositionChartPoint, PositionReturn } from "../types";
 import { formatPrice } from "../format";
 
 type PositionLineChartProps = {
   points?: PositionChartPoint[];
+  returns?: PositionReturn[];
 };
 
-export function PositionLineChart({ points = [] }: PositionLineChartProps) {
+export function PositionLineChart({ points = [], returns = [] }: PositionLineChartProps) {
   const chartRef = useRef<HTMLDivElement>(null);
   const focusedOnCurrentRef = useRef(false);
 
@@ -23,7 +24,7 @@ export function PositionLineChart({ points = [] }: PositionLineChartProps) {
       (chart.clientWidth - current.clientWidth) / 2;
   }, [points]);
 
-  if (points.length === 0) return null;
+  if (points.length === 0 && returns.length === 0) return null;
 
   const currentPoint = points.find(
     (point) => point.label === "LTP" || point.label === "Latest Close",
@@ -48,10 +49,12 @@ export function PositionLineChart({ points = [] }: PositionLineChartProps) {
   }
 
   return (
-    <div
-      ref={chartRef}
-      className="position-line-chart-scroll w-full min-w-0 overflow-x-scroll px-1 pb-2 pt-1"
-    >
+    <div>
+    {points.length > 0 && (
+      <div
+        ref={chartRef}
+        className="position-line-chart-scroll w-full min-w-0 overflow-x-scroll px-1 pb-2 pt-1"
+      >
       <div
         className="grid min-w-max"
         style={{ gridTemplateColumns: `repeat(${points.length}, minmax(4.25rem, 1fr))` }}
@@ -100,6 +103,28 @@ export function PositionLineChart({ points = [] }: PositionLineChartProps) {
           );
         })}
       </div>
+      </div>
+    )}
+    {returns.length > 0 && (
+      <div className="flex flex-wrap gap-x-3 gap-y-1 px-1 pb-1 text-[10px] leading-tight text-terminal-muted">
+        {returns.map((positionReturn) => {
+          const tone =
+            positionReturn.value > 0
+              ? "text-terminal-entry"
+              : positionReturn.value < 0
+                ? "text-terminal-avoid"
+                : "text-terminal-muted";
+          return (
+            <span key={positionReturn.label} className="whitespace-nowrap">
+              {positionReturn.label}{" "}
+              <span className={`font-bold ${tone}`}>
+                {`${positionReturn.value >= 0 ? "+" : ""}${positionReturn.value.toFixed(1)}%`}
+              </span>
+            </span>
+          );
+        })}
+      </div>
+    )}
     </div>
   );
 }

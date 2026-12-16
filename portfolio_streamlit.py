@@ -4,7 +4,10 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from kite_analytics import position_line_chart_points_from_dashboard_column
+from kite_analytics import (
+    _position_returns_by_symbol,
+    position_line_chart_points_from_dashboard_column,
+)
 
 from getHldgBrk import (
     _active_breakdown_df,
@@ -328,6 +331,7 @@ def build_portfolio_terminal_snapshot(
     *,
     as_of: str,
     dashboard_df: pd.DataFrame | None = None,
+    returns_df: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     empty_snapshot = {
         "asOf": as_of,
@@ -373,6 +377,7 @@ def build_portfolio_terminal_snapshot(
     total_day_pnl = non_mtf_day_pnl + mtf_totals["dayPnl"]
     total_pnl_pct = (total_pnl / total_invested * 100) if total_invested else 0
     total_day_pnl_pct = (total_day_pnl / total_invested * 100) if total_invested else 0
+    returns_by_symbol = _position_returns_by_symbol(returns_df)
 
     sectors: list[dict[str, Any]] = []
     for sector, sector_df in display_df.groupby("Sector", sort=False):
@@ -402,6 +407,10 @@ def build_portfolio_terminal_snapshot(
                     "pnlPct": _component_number(holding.get("P&L %")),
                     "dayChangePct": _component_number(holding.get("DayChg %")),
                     "positionChart": position_chart,
+                    "positionReturns": [
+                        {"label": label, "value": value}
+                        for label, value in returns_by_symbol.get(symbol.upper(), [])
+                    ],
                     "batches": _portfolio_component_batches(holding.get("Symbol"), holding.get("ISIN"), holdings_breakdown_df),
                 }
             )

@@ -17,6 +17,7 @@ export type Holding = {
   pnlPct: number;
   dayChangePct: number;
   positionChart?: PositionChartPoint[];
+  positionReturns?: PositionReturn[];
   batches: Batch[];
 };
 
@@ -25,6 +26,11 @@ export type PositionChartPoint = {
   value: number;
   distance: string | null;
   date?: string | null;
+};
+
+export type PositionReturn = {
+  label: string;
+  value: number;
 };
 
 export type SectorGroup = {
