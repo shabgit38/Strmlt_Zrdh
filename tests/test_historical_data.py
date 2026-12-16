@@ -5,6 +5,7 @@ import pandas as pd
 from kiteconnect import KiteConnect
 
 from kite_analytics import (
+    build_historic_dashboard_frames,
     format_price_ladder_summary_html,
     get_kite_historical_data,
     load_analytics_history,
@@ -113,6 +114,29 @@ class HistoricalDataTests(unittest.TestCase):
             self.assertLess(requested_interval, pd.Timedelta(days=2000))
         finally:
             load_analytics_history.clear()
+
+    def test_dashboard_returns_use_cached_history_and_live_ltp(self):
+        history = pd.DataFrame(
+            {
+                "Open": [100.0, 110.0],
+                "High": [101.0, 111.0],
+                "Low": [99.0, 109.0],
+                "Close": [100.0, 110.0],
+            },
+            index=pd.to_datetime(["2025-12-29", "2026-01-05"]),
+        )
+        with patch("kite_analytics.load_analytics_history", return_value=history):
+            returns_df, _, failed_symbols, _ = build_historic_dashboard_frames(
+                self.kite,
+                [{"Ticker": "RELIANCE", "instrument_token": 123}],
+                "2026-01-05",
+                live_ltp_by_symbol={"RELIANCE": 121.0},
+                include_close_prices=False,
+                include_ladders=False,
+            )
+
+        self.assertEqual(failed_symbols, [])
+        self.assertEqual(returns_df.loc[0, "1W Return %"], 21.0)
 
     def test_price_ladder_summary_lists_index_names_beside_each_range(self):
         dashboard = pd.DataFrame(

@@ -1427,6 +1427,16 @@ def fetch_and_display_holdings():
                 buy_avg_key="average_price",
                 quantity_key="quantity",
             )
+            returns_df, _, returns_failed_symbols, _ = build_historic_dashboard_frames(
+                kite,
+                analytics_rows,
+                as_of_date,
+                symbol_key="tradingsymbol",
+                token_key="instrument_token",
+                live_ltp_by_symbol=analytics_ltp_by_symbol,
+                include_close_prices=False,
+                include_ladders=False,
+            )
             momentum_df, momentum_failed_symbols, momentum_error = _calculate_holdings_momentum_data(
                 kite,
                 df,
@@ -1449,7 +1459,7 @@ def fetch_and_display_holdings():
             st.session_state["kite_holdings_token_rows"] = df.to_dict(orient="records")
             st.session_state["kite_holdings_analytics_token_rows"] = analytics_rows
             st.session_state["kite_holdings_as_of_date"] = as_of_date
-            st.session_state.pop("kite_holdings_returns_df", None)
+            st.session_state["kite_holdings_returns_df"] = returns_df
             st.session_state["kite_holdings_momentum_df"] = momentum_df
             st.session_state["kite_holdings_early_entry_labels"] = early_entry_labels
             st.session_state["kite_holdings_momentum_failed_symbols"] = momentum_failed_symbols
@@ -1459,6 +1469,10 @@ def fetch_and_display_holdings():
                 st.session_state["kite_holdings_momentum_error"] = momentum_error
             else:
                 st.session_state.pop("kite_holdings_momentum_error", None)
+            if returns_failed_symbols:
+                st.session_state["kite_holdings_returns_failed_symbols"] = returns_failed_symbols
+            else:
+                st.session_state.pop("kite_holdings_returns_failed_symbols", None)
             st.session_state["kite_holdings_fetched_at"] = pd.Timestamp.now().isoformat()
             st.session_state["kite_holdings_ltp_refreshed_at"] = st.session_state["kite_holdings_fetched_at"]
             st.session_state.pop("kite_holdings_ltp_refresh_error", None)
@@ -1735,6 +1749,13 @@ def _render_holdings_analytics_tab(kite_holdings_df: pd.DataFrame | None) -> Non
             "No momentum data returned for: "
             + ", ".join(momentum_failed_symbols[:10])
             + ("..." if len(momentum_failed_symbols) > 10 else "")
+        )
+    returns_failed_symbols = st.session_state.get("kite_holdings_returns_failed_symbols", [])
+    if returns_failed_symbols:
+        st.warning(
+            "No returns data returned for: "
+            + ", ".join(returns_failed_symbols[:10])
+            + ("..." if len(returns_failed_symbols) > 10 else "")
         )
 
     _render_holdings_momentum_summary(momentum_df, day_movers_df, mtf_symbol_set, exited_symbols)
@@ -2457,6 +2478,8 @@ if selected_main_tab == "Historic Data":
             if has_matching_dashboard:
                 st.session_state["historic_pending_ltp_tickers"] = raw_tickers
             else:
+                st.session_state.pop("historic_returns_df", None)
+                st.session_state.pop("historic_returns_failed_symbols", None)
                 st.session_state["historic_pending_tickers"] = raw_tickers
                 st.session_state["historic_pending_benchmark"] = benchmark_symbol
 
@@ -2485,6 +2508,21 @@ if selected_main_tab == "Historic Data":
                 )
                 st.session_state["historic_live_ltp_by_symbol"] = live_ltp_by_symbol
                 st.session_state["historic_ltp_refreshed_at"] = pd.Timestamp.now().isoformat()
+                token_rows = st.session_state.get("historic_token_rows", [])
+                if token_rows and live_ltp_by_symbol:
+                    returns_df, _, returns_failed_symbols, _ = build_historic_dashboard_frames(
+                        historic_kite,
+                        token_rows,
+                        st.session_state.get("historic_as_of_date") or datetime.now().date().isoformat(),
+                        live_ltp_by_symbol=live_ltp_by_symbol,
+                        include_close_prices=False,
+                        include_ladders=False,
+                    )
+                    st.session_state["historic_returns_df"] = returns_df
+                    if returns_failed_symbols:
+                        st.session_state["historic_returns_failed_symbols"] = returns_failed_symbols
+                    else:
+                        st.session_state.pop("historic_returns_failed_symbols", None)
                 missing_ltp_symbols = sorted(
                     set(pending_historic_ltp_tickers) - set(live_ltp_by_symbol)
                 )
@@ -2555,8 +2593,21 @@ if selected_main_tab == "Historic Data":
                         as_of_date,
                         live_ltp_by_symbol=live_ltp_by_symbol,
                     )
+                    returns_df, _, returns_failed_symbols, _ = build_historic_dashboard_frames(
+                        historic_kite,
+                        token_rows,
+                        as_of_date,
+                        live_ltp_by_symbol=live_ltp_by_symbol,
+                        include_close_prices=False,
+                        include_ladders=False,
+                    )
                     st.session_state["historic_dashboard_df"] = dashboard_df
                     st.session_state["historic_day_movers_df"] = day_movers_df
+                    st.session_state["historic_returns_df"] = returns_df
+                    if returns_failed_symbols:
+                        st.session_state["historic_returns_failed_symbols"] = returns_failed_symbols
+                    else:
+                        st.session_state.pop("historic_returns_failed_symbols", None)
                     st.session_state["historic_live_ltp_by_symbol"] = live_ltp_by_symbol
                     st.session_state["historic_skipped_symbols"] = skipped_symbols
                     st.session_state["historic_momentum_benchmark_used"] = pending_benchmark
@@ -2569,7 +2620,6 @@ if selected_main_tab == "Historic Data":
                         pending_benchmark,
                     )
                     st.session_state.pop("historic_ltp_missing_symbols", None)
-                    st.session_state.pop("historic_returns_df", None)
                     st.session_state.pop("historic_close_prices_df", None)
 
                     if benchmark_token_map:
@@ -2649,6 +2699,14 @@ if selected_main_tab == "Historic Data":
             "No dashboard data returned for: "
             + ", ".join(skipped_symbols[:10])
             + ("..." if len(skipped_symbols) > 10 else "")
+        )
+
+    returns_failed_symbols = st.session_state.get("historic_returns_failed_symbols", [])
+    if returns_failed_symbols:
+        st.warning(
+            "No returns data returned for: "
+            + ", ".join(returns_failed_symbols[:10])
+            + ("..." if len(returns_failed_symbols) > 10 else "")
         )
 
     momentum_failed_symbols = st.session_state.get("historic_momentum_failed_symbols", [])
