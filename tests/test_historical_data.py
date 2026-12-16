@@ -10,6 +10,10 @@ from kite_analytics import (
     get_kite_historical_data,
     load_analytics_history,
 )
+from top_gainers_losers import (
+    build_period_returns_summary,
+    display_period_returns_summary,
+)
 
 
 class HistoricalDataTests(unittest.TestCase):
@@ -137,6 +141,44 @@ class HistoricalDataTests(unittest.TestCase):
 
         self.assertEqual(failed_symbols, [])
         self.assertEqual(returns_df.loc[0, "1W Return %"], 21.0)
+
+    def test_period_returns_summary_ranks_top_five_gainers_and_losers(self):
+        returns_df = pd.DataFrame(
+            {
+                "Ticker": ["a", "b", "c", "d", "e", "f", "g"],
+                "1W Return %": [8, 6, 4, 2, 1, -3, -7],
+            }
+        )
+
+        summary = build_period_returns_summary(returns_df)
+        gainers = summary[summary["Metric"].eq("Gainers")]
+        losers = summary[summary["Metric"].eq("Losers")]
+
+        self.assertEqual(gainers["Ticker"].tolist(), ["A", "B", "C", "D", "E"])
+        self.assertEqual(losers["Ticker"].tolist(), ["G", "F"])
+        self.assertTrue(summary["Period"].eq("1W").all())
+
+    def test_period_returns_renderer_outputs_all_six_period_cards(self):
+        returns_df = pd.DataFrame(
+            {
+                "Ticker": ["GAINER", "LOSER"],
+                "1W Return %": [1.0, -1.0],
+                "1M Return %": [1.0, -1.0],
+                "3M Return %": [1.0, -1.0],
+                "6M Return %": [1.0, -1.0],
+                "1Y Return %": [1.0, -1.0],
+                "YTD Return %": [1.0, -1.0],
+            }
+        )
+        with patch("top_gainers_losers.st.markdown") as markdown:
+            display_period_returns_summary(returns_df)
+
+        rendered_html = markdown.call_args_list[-1].args[0]
+        self.assertEqual(rendered_html.count("class='tgl-card'"), 6)
+        self.assertIn("1W", rendered_html)
+        self.assertIn("YTD", rendered_html)
+        self.assertIn("Top 5 gainers", rendered_html)
+        self.assertIn("Top 5 losers", rendered_html)
 
     def test_price_ladder_summary_lists_index_names_beside_each_range(self):
         dashboard = pd.DataFrame(

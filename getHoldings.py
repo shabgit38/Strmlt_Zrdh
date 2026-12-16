@@ -33,6 +33,7 @@ from top_gainers_losers import (
     build_portfolio_day_movers_summary,
     display_day_movers_summary,
     display_portfolio_day_movers_summary,
+    display_period_returns_summary,
 )
 from getHldgBrk import (
     EXITED_HOLDINGS_INDEX_NAME,
@@ -2745,6 +2746,8 @@ if selected_main_tab == "Historic Data":
                 _render_holdings_momentum_summary(momentum_df, day_movers_df)
             with day_movers_col:
                 display_day_movers_summary(day_movers_df)
+
+            display_period_returns_summary(returns_df)
 
             ema_filter_col, proximity_filter_col, proximity_pct_col = st.columns([2, 2, 1], gap="small")
             with ema_filter_col:

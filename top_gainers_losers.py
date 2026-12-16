@@ -138,6 +138,48 @@ def build_day_movers_summary(day_movers_df: pd.DataFrame, limit: int = 5) -> pd.
     return pd.DataFrame(rows)
 
 
+def build_period_returns_summary(returns_df: pd.DataFrame, limit: int = 5) -> pd.DataFrame:
+    if returns_df.empty or "Ticker" not in returns_df.columns:
+        return pd.DataFrame(columns=["Period", "Metric", "Rank", "Ticker", "Return %"])
+
+    periods = [
+        ("1W", "1W Return %"),
+        ("1M", "1M Return %"),
+        ("3M", "3M Return %"),
+        ("6M", "6M Return %"),
+        ("1Y", "1Y Return %"),
+        ("YTD", "YTD Return %"),
+    ]
+    tickers = returns_df["Ticker"].astype(str).str.strip().str.upper()
+    rows: list[dict[str, Any]] = []
+    for period, column in periods:
+        if column not in returns_df.columns:
+            continue
+        values = pd.DataFrame(
+            {
+                "Ticker": tickers,
+                "Return %": pd.to_numeric(returns_df[column], errors="coerce"),
+            }
+        ).dropna(subset=["Return %"])
+        values = values[values["Ticker"].ne("")]
+        for label, ascending, mask in [
+            ("Gainers", False, values["Return %"].gt(0)),
+            ("Losers", True, values["Return %"].lt(0)),
+        ]:
+            movers = values.loc[mask].sort_values("Return %", ascending=ascending).head(limit)
+            for rank, (_, row) in enumerate(movers.iterrows(), start=1):
+                rows.append(
+                    {
+                        "Period": period,
+                        "Metric": label,
+                        "Rank": rank,
+                        "Ticker": row["Ticker"],
+                        "Return %": row["Return %"],
+                    }
+                )
+    return pd.DataFrame(rows, columns=["Period", "Metric", "Rank", "Ticker", "Return %"])
+
+
 def _format_signed_rupees(value: Any) -> str:
     converted = pd.to_numeric(value, errors="coerce")
     numeric_value = 0.0 if pd.isna(converted) else float(converted)
@@ -256,6 +298,22 @@ def _inject_summary_card_styles() -> None:
             color: rgba(128, 128, 128, 0.9);
             font-size: 0.8rem;
         }
+        .tgl-period-card-grid {
+            display: grid;
+            grid-template-columns: repeat(6, minmax(170px, 1fr));
+            gap: 0.65rem;
+            overflow-x: auto;
+            margin: 0.2rem 0 0.85rem;
+        }
+        .tgl-period-card__section + .tgl-period-card__section {
+            margin-top: 0.55rem;
+        }
+        .tgl-period-card__section-title {
+            color: #94A3B8;
+            font-size: 0.68rem;
+            font-weight: 700;
+            margin-bottom: 0.18rem;
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -302,3 +360,50 @@ def display_day_movers_summary(day_movers_df: pd.DataFrame) -> None:
         return
 
     _render_grouped_summary(summary_df, ["Top Gainers", "Top Losers"])
+
+
+def display_period_returns_summary(returns_df: pd.DataFrame) -> None:
+    summary_df = build_period_returns_summary(returns_df)
+    if summary_df.empty:
+        st.info("No period return data available.")
+        return
+
+    _inject_summary_card_styles()
+    cards_html: list[str] = []
+    periods = ["1W", "1M", "3M", "6M", "1Y", "YTD"]
+    for period in periods:
+        cards_html.append(
+            f"<div class='tgl-card' style='--tgl-accent:#5EA6D1;'>"
+            "<div class='tgl-card__header'>"
+            "<span class='tgl-card__bar'></span>"
+            f"<span>{period}</span>"
+            "</div>"
+        )
+        for metric, color in [("Gainers", "#7DCE9B"), ("Losers", "#DC2626")]:
+            movers = summary_df[
+                summary_df["Period"].eq(period) & summary_df["Metric"].eq(metric)
+            ]
+            cards_html.append(
+                "<div class='tgl-period-card__section'>"
+                f"<div class='tgl-period-card__section-title'>Top 5 {metric.lower()}</div>"
+            )
+            if movers.empty:
+                cards_html.append("<div class='tgl-card__empty'>-</div>")
+            else:
+                for _, mover in movers.iterrows():
+                    ticker = escape(str(mover["Ticker"]))
+                    rank = int(mover["Rank"])
+                    value = _format_pct(mover["Return %"])
+                    cards_html.append(
+                        "<div class='tgl-card__row'>"
+                        f"<span class='tgl-card__symbol'>{rank}. {ticker}</span>"
+                        f"<span class='tgl-card__value' style='color:{color};'>{escape(value)}</span>"
+                        "</div>"
+                    )
+            cards_html.append("</div>")
+        cards_html.append("</div>")
+
+    st.markdown(
+        "<div class='tgl-period-card-grid'>" + "".join(cards_html) + "</div>",
+        unsafe_allow_html=True,
+    )
