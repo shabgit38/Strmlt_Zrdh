@@ -2146,6 +2146,7 @@ if selected_main_tab == "Holdings":
                 st.warning("Fetch holdings before loading returns.")
             else:
                 st.session_state.pop("kite_holdings_returns_df", None)
+                returns_notices: list[str] = []
                 try:
                     with st.spinner("Refreshing live prices and calculating holdings returns..."):
                         returns_kite, _, _ = bootstrap_kite_app("Zerodha Holdings")
@@ -2187,7 +2188,7 @@ if selected_main_tab == "Holdings":
                                 fresh_token_rows.append(fresh_row)
 
                             if missing_return_symbols:
-                                st.warning(
+                                returns_notices.append(
                                     "Returns were not updated for symbols without a fresh LTP: "
                                     + ", ".join(sorted(set(missing_return_symbols))[:10])
                                     + ("..." if len(set(missing_return_symbols)) > 10 else "")
@@ -2208,17 +2209,26 @@ if selected_main_tab == "Holdings":
                                 )
                                 st.session_state["kite_holdings_returns_df"] = returns_df
                                 if returns_failed_symbols:
-                                    st.warning(
+                                    returns_notices.append(
                                         "No returns data returned for: "
                                         + ", ".join(returns_failed_symbols[:10])
                                         + ("..." if len(returns_failed_symbols) > 10 else "")
                                     )
+                                st.session_state["kite_holdings_returns_notices"] = returns_notices
+                                st.session_state["kite_holdings_returns_needs_refresh"] = True
                 except Exception as exc:
                     if is_token_error(exc):
                         clear_auth_state()
                         st.error("Your session expired. Please login again to load returns.")
                         st.rerun()
                     st.error(f"Error loading returns: {exc}")
+                if returns_notices and not st.session_state.get("kite_holdings_returns_needs_refresh"):
+                    for notice in returns_notices:
+                        st.warning(notice)
+        if st.session_state.pop("kite_holdings_returns_needs_refresh", False):
+            st.rerun()
+        for notice in st.session_state.pop("kite_holdings_returns_notices", []):
+            st.warning(notice)
         if "kite_holdings_returns_df" in st.session_state:
             display_historic_returns_frame(
                 st.session_state.get("kite_holdings_returns_df", pd.DataFrame()),
@@ -2761,6 +2771,7 @@ if selected_main_tab == "Historic Data":
                     st.warning("Fetch a historic dashboard before loading returns.")
                 else:
                     st.session_state.pop("historic_returns_df", None)
+                    returns_notices: list[str] = []
                     try:
                         with st.spinner("Refreshing live prices and calculating historical returns..."):
                             returns_kite, _, _ = bootstrap_kite_app("Zerodha Historical Data")
@@ -2784,7 +2795,7 @@ if selected_main_tab == "Historic Data":
                             missing_ltp_symbols = sorted(set(symbols) - set(live_ltp_by_symbol))
                             if missing_ltp_symbols:
                                 st.session_state["historic_ltp_missing_symbols"] = missing_ltp_symbols
-                                st.warning(
+                                returns_notices.append(
                                     "Returns were not updated for symbols without a fresh LTP: "
                                     + ", ".join(missing_ltp_symbols[:10])
                                     + ("..." if len(missing_ltp_symbols) > 10 else "")
@@ -2824,17 +2835,26 @@ if selected_main_tab == "Historic Data":
                                 )
                                 st.session_state["historic_returns_df"] = returns_df
                                 if returns_failed_symbols:
-                                    st.warning(
+                                    returns_notices.append(
                                         "No returns data returned for: "
                                         + ", ".join(returns_failed_symbols[:10])
                                         + ("..." if len(returns_failed_symbols) > 10 else "")
                                     )
+                                st.session_state["historic_returns_notices"] = returns_notices
+                                st.session_state["historic_returns_needs_refresh"] = True
                     except Exception as exc:
                         if is_token_error(exc):
                             clear_auth_state()
                             st.error("Your session expired. Please login again to load returns.")
                             st.rerun()
                         st.error(f"Error loading returns: {exc}")
+                    if returns_notices and not st.session_state.get("historic_returns_needs_refresh"):
+                        for notice in returns_notices:
+                            st.warning(notice)
+            if st.session_state.pop("historic_returns_needs_refresh", False):
+                st.rerun()
+            for notice in st.session_state.pop("historic_returns_notices", []):
+                st.warning(notice)
             if "historic_returns_df" in st.session_state:
                 display_historic_returns_frame(
                     st.session_state.get("historic_returns_df", pd.DataFrame()),
