@@ -1736,6 +1736,7 @@ def _render_holdings_analytics_tab(kite_holdings_df: pd.DataFrame | None) -> Non
     mtf_symbol_set = portfolio_streamlit.mtf_symbols(kite_holdings_df)
 
     display_portfolio_day_movers_summary(kite_holdings_df)
+    display_period_returns_summary(returns_df)
 
     exited_error = st.session_state.get("kite_holdings_exited_error")
     if exited_error:
