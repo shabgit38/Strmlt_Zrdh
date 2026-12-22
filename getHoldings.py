@@ -59,6 +59,7 @@ from getHldgBrk import (
     _normalized_symbol_value,
     _refresh_holdings_breakdown_state_for_symbols,
     _render_add_holdings_breakdown_entries_form,
+    _render_symbol_discrepancy_forms,
     ORDER_SYNC_SKIPPED_SELLS_STATE_KEY,
     _set_holdings_breakdown_state,
     build_holdings_breakdown_order_suggestions,
@@ -2415,6 +2416,7 @@ if selected_main_tab == "Holdings":
                     if suggested_frames
                     else pd.DataFrame()
                 )
+                saved_breakdown_symbols: list[str] = []
                 if not suggested_entries.empty:
                     suggestion_parts: list[str] = []
                     if not sell_order_suggestions.empty:
@@ -2436,32 +2438,41 @@ if selected_main_tab == "Holdings":
                     st.warning(
                         "Review suggested breakdown updates below: "
                         + " and ".join(suggestion_parts)
-                        + ". Verify prices/dates and click Save entries."
+                        + ". Verify prices/dates and click Save for each symbol."
                     )
-                with st.expander(
-                    "Add Breakdown Entries",
-                    expanded=not suggested_entries.empty,
-                ):
+                    with st.expander("Verify Discrepancies", expanded=True):
+                        try:
+                            saved_breakdown_symbols.extend(
+                                _render_symbol_discrepancy_forms(
+                                    suggested_entries,
+                                    st.session_state.get("ltp_by_symbol", {}),
+                                )
+                            )
+                        except Exception as exc:
+                            st.error(f"Failed to save discrepancy entries: {exc}")
+
+                with st.expander("Add Breakdown Entries", expanded=False):
                     try:
-                        added_symbols = _render_add_holdings_breakdown_entries_form(
-                            st.session_state.get("ltp_by_symbol", {}),
-                            suggested_entries=suggested_entries,
+                        saved_breakdown_symbols.extend(
+                            _render_add_holdings_breakdown_entries_form(
+                                st.session_state.get("ltp_by_symbol", {}),
+                            )
                         )
                     except Exception as exc:
-                        added_symbols = []
                         st.error(f"Failed to add holdings breakdown entries: {exc}")
 
-                    if added_symbols:
-                        try:
-                            with st.spinner("Refreshing holdings breakdown..."):
-                                _refresh_holdings_breakdown_state_for_symbols(added_symbols)
-                            st.session_state[HOLDINGS_BREAKDOWN_VIEW_STATE_KEY] = True
-                            st.session_state[HOLDINGS_BREAKDOWN_ADD_MESSAGE_KEY] = (
-                                "Added/updated breakdown entries for: " + ", ".join(added_symbols)
-                            )
-                            st.rerun()
-                        except Exception as exc:
-                            st.warning(f"Could not refresh holdings breakdown from Supabase: {exc}")
+                if saved_breakdown_symbols:
+                    unique_saved_symbols = sorted(set(saved_breakdown_symbols))
+                    try:
+                        with st.spinner("Refreshing holdings breakdown..."):
+                            _refresh_holdings_breakdown_state_for_symbols(unique_saved_symbols)
+                        st.session_state[HOLDINGS_BREAKDOWN_VIEW_STATE_KEY] = True
+                        st.session_state[HOLDINGS_BREAKDOWN_ADD_MESSAGE_KEY] = (
+                            "Added/updated breakdown entries for: " + ", ".join(unique_saved_symbols)
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.warning(f"Could not refresh holdings breakdown from Supabase: {exc}")
 
                 st.markdown(
                     '<div style="border-top: 2px solid #f59e0b; margin: 1rem 0;"></div>',

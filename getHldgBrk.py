@@ -1571,6 +1571,56 @@ def _render_add_holdings_breakdown_entries_form(
     return affected_symbols
 
 
+def _render_symbol_discrepancy_forms(
+    suggested_entries: pd.DataFrame,
+    ltp_by_symbol: dict[str, float],
+) -> list[str]:
+    """Render one stacked form and Save button per symbol for discrepancy verification."""
+    if suggested_entries is None or suggested_entries.empty or "Symbol" not in suggested_entries.columns:
+        return []
+
+    blank_row = _empty_add_breakdown_entries_df()
+    prepared_df = suggested_entries.copy()
+    for column in blank_row.columns:
+        if column not in prepared_df.columns:
+            prepared_df[column] = blank_row.iloc[0][column]
+    prepared_df["_symbol_key"] = prepared_df["Symbol"].apply(_normalized_symbol_value)
+    prepared_df = prepared_df[prepared_df["_symbol_key"].ne("")]
+    if prepared_df.empty:
+        return []
+
+    affected_symbols: list[str] = []
+    for symbol in sorted(prepared_df["_symbol_key"].unique()):
+        symbol_df = (
+            prepared_df[prepared_df["_symbol_key"] == symbol]
+            .drop(columns=["_symbol_key"])
+            .reset_index(drop=True)
+        )
+        editor_sig = hashlib.sha1(
+            symbol_df.fillna("").astype(str).to_csv(index=False).encode("utf-8")
+        ).hexdigest()[:10]
+        with st.container(border=True):
+            st.markdown(f"**{symbol}** — {len(symbol_df)} row(s)")
+            with st.form(f"verify_discrepancy_form_{symbol}"):
+                edited_df = st.data_editor(
+                    symbol_df,
+                    width="stretch",
+                    hide_index=True,
+                    num_rows="dynamic",
+                    column_config=_add_breakdown_entries_column_config(),
+                    key=f"verify_discrepancy_editor_{symbol}_{editor_sig}",
+                )
+                submitted = st.form_submit_button(f"Save {symbol}", type="primary")
+            if submitted:
+                st.session_state[ORDER_SYNC_SKIPPED_SELLS_STATE_KEY] = []
+                affected_symbols.extend(
+                    _save_holdings_breakdown_entries(edited_df, ltp_by_symbol)
+                )
+                for message in st.session_state.get(ORDER_SYNC_SKIPPED_SELLS_STATE_KEY, []):
+                    st.warning(message)
+    return sorted(set(affected_symbols))
+
+
 def update_holdings_breakdown_from_orders(orders: list[dict[str, Any]]) -> list[str]:
     order_events: list[dict[str, Any]] = []
     st.session_state[ORDER_SYNC_SKIPPED_SELLS_STATE_KEY] = []
