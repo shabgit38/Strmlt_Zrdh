@@ -216,7 +216,7 @@ class HoldingsBreakdownOrderTests(unittest.TestCase):
         self.assertEqual(record["total_qty"], 3)
         self.assertIsNone(record["holding_status"])
 
-    def test_sell_order_uses_event_trade_date_for_exit(self):
+    def test_sell_order_suggestion_uses_event_trade_date_for_exit(self):
         today = date.today()
         timestamp = f"{today.isoformat()} 10:00:00"
         symbol_df = pd.DataFrame(
@@ -227,6 +227,7 @@ class HoldingsBreakdownOrderTests(unittest.TestCase):
                     "symbol": "ABC",
                     "id": 1,
                     "batch_qty": 5,
+                    "batch_price": 10.0,
                     "trade_date": today.isoformat(),
                 },
             ]
@@ -241,27 +242,159 @@ class HoldingsBreakdownOrderTests(unittest.TestCase):
             "transaction_type": "SELL",
         }
 
+        suggestions = getHldgBrk.build_holdings_breakdown_order_suggestions(
+            [order],
+            symbol_df,
+        )
+        self.assertEqual(len(suggestions), 1)
+        self.assertEqual(suggestions.loc[0, "Symbol"], "ABC")
+        self.assertEqual(suggestions.loc[0, "Exit Date"], today)
+        self.assertEqual(suggestions.loc[0, "Exit Qty"], 2)
+        self.assertEqual(suggestions.loc[0, "Exit Price"], 12.5)
+        self.assertEqual(suggestions.loc[0, "Source Order ID"], "order-1")
+
         with (
             patch.object(getHldgBrk.st, "session_state", {}),
-            patch.object(
-                getHldgBrk,
-                "load_holdings_breakdown_from_supabase",
-                return_value=pd.DataFrame(),
-            ),
             patch.object(
                 getHldgBrk,
                 "load_holdings_breakdown_for_symbols",
                 return_value=symbol_df,
             ),
             patch.object(getHldgBrk, "_apply_batch_exit") as apply_batch_exit,
-            patch.object(getHldgBrk, "_recalculate_summary_from_supabase_batches"),
+            patch.object(getHldgBrk, "_recalculate_or_create_holdings_summary"),
             patch.object(getHldgBrk, "sync_exited_holdings_index"),
         ):
-            affected_symbols = getHldgBrk.update_holdings_breakdown_from_orders([order])
+            affected_symbols = getHldgBrk._save_holdings_breakdown_entries(
+                suggestions,
+                {},
+            )
 
         self.assertEqual(affected_symbols, ["ABC"])
         apply_batch_exit.assert_called_once()
         self.assertEqual(apply_batch_exit.call_args.kwargs["exit_date"], today)
+
+    def test_reconciliation_includes_mtf_quantity_and_avoids_false_discrepancy(self):
+        holdings_df = pd.DataFrame(
+            [
+                {
+                    "tradingsymbol": "TATASTEEL",
+                    "isin": "INE081A01020",
+                    "quantity": 100,
+                    "t1_quantity": 10,
+                    "average_price": 150.0,
+                    "mtf": {"quantity": 40, "average_price": 155.0},
+                }
+            ]
+        )
+        breakdown_df = pd.DataFrame(
+            [
+                {
+                    "row_type": "SUMMARY",
+                    "symbol": "TATASTEEL",
+                    "isin": "INE081A01020",
+                    "total_qty": 150,
+                },
+                {
+                    "row_type": "BATCH",
+                    "symbol": "TATASTEEL",
+                    "isin": "INE081A01020",
+                    "id": 1,
+                    "batch_qty": 110,
+                    "batch_price": 150.0,
+                },
+                {
+                    "row_type": "BATCH",
+                    "symbol": "TATASTEEL",
+                    "isin": "INE081A01020",
+                    "id": 2,
+                    "trade_type": "MTF",
+                    "batch_qty": 40,
+                    "batch_price": 155.0,
+                },
+            ]
+        )
+
+        suggestions = getHldgBrk.build_holdings_breakdown_reconciliation_suggestions(
+            holdings_df,
+            breakdown_df,
+        )
+        self.assertTrue(suggestions.empty)
+
+    def test_reconciliation_suggests_buy_and_sell_without_double_counting_pending_sell(self):
+        today = date.today()
+        holdings_df = pd.DataFrame(
+            [
+                {
+                    "tradingsymbol": "BUYME",
+                    "isin": "INE001",
+                    "quantity": 15,
+                    "t1_quantity": 0,
+                    "average_price": 200.0,
+                },
+                {
+                    "tradingsymbol": "MTFONLY",
+                    "isin": "INE002",
+                    "quantity": 0,
+                    "t1_quantity": 0,
+                    "average_price": 0.0,
+                    "mtf": {"quantity": 5, "average_price": 300.0},
+                },
+                {
+                    "tradingsymbol": "SELLME",
+                    "isin": "INE003",
+                    "quantity": 6,
+                    "t1_quantity": 0,
+                    "average_price": 100.0,
+                },
+                {
+                    "tradingsymbol": "PENDSELL",
+                    "isin": "INE004",
+                    "quantity": 8,
+                    "t1_quantity": 0,
+                    "average_price": 50.0,
+                },
+            ]
+        )
+        breakdown_df = pd.DataFrame(
+            [
+                {"row_type": "SUMMARY", "symbol": "BUYME", "isin": "INE001", "total_qty": 10},
+                {"row_type": "BATCH", "symbol": "BUYME", "isin": "INE001", "id": 1, "batch_qty": 10, "batch_price": 190.0},
+                {"row_type": "SUMMARY", "symbol": "SELLME", "isin": "INE003", "total_qty": 10},
+                {"row_type": "BATCH", "symbol": "SELLME", "isin": "INE003", "id": 2, "batch_qty": 10, "batch_price": 90.0, "trade_date": today.isoformat()},
+                {"row_type": "SUMMARY", "symbol": "PENDSELL", "isin": "INE004", "total_qty": 10},
+                {"row_type": "BATCH", "symbol": "PENDSELL", "isin": "INE004", "id": 3, "batch_qty": 10, "batch_price": 45.0, "trade_date": today.isoformat()},
+            ]
+        )
+        pending_sells = pd.DataFrame(
+            [
+                {
+                    "Symbol": "PENDSELL",
+                    "Exit?": True,
+                    "Exit Qty": 2,
+                    "Exit Price": 60.0,
+                    "Exit Date": today,
+                    "Source Order ID": "ord-9",
+                    getHldgBrk.BREAKDOWN_BATCH_ID_COLUMN: "3",
+                }
+            ]
+        )
+
+        suggestions = getHldgBrk.build_holdings_breakdown_reconciliation_suggestions(
+            holdings_df,
+            breakdown_df,
+            sell_order_suggestions=pending_sells,
+        )
+
+        by_symbol = {row["Symbol"]: row for _, row in suggestions.iterrows()}
+        self.assertEqual(set(by_symbol), {"BUYME", "MTFONLY", "SELLME"})
+        self.assertEqual(by_symbol["BUYME"]["Qty"], 5)
+        self.assertEqual(by_symbol["BUYME"]["Price"], 200.0)
+        self.assertFalse(by_symbol["BUYME"]["Exit?"])
+        self.assertEqual(by_symbol["MTFONLY"]["Qty"], 5)
+        self.assertEqual(by_symbol["MTFONLY"]["Price"], 300.0)
+        self.assertTrue(by_symbol["MTFONLY"]["MTF?"])
+        self.assertEqual(by_symbol["SELLME"]["Exit Qty"], 4)
+        self.assertTrue(by_symbol["SELLME"]["Exit?"])
 
 
 if __name__ == "__main__":

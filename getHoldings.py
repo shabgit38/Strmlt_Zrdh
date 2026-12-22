@@ -22,7 +22,19 @@ from kite_analytics import (
     highlight_numeric_scale_cells,
     load_analytics_history,
 )
-from kite_auth import bootstrap_kite_app, clear_auth_state, get_secret_value, is_token_error
+from kite_auth import (
+    PAID_HISTORICAL_DATA_MESSAGE,
+    PAID_MARKET_DATA_MESSAGE,
+    bootstrap_kite_app,
+    clear_auth_state,
+    get_secret_value,
+    is_historical_data_available,
+    is_market_data_available,
+    is_permission_error,
+    is_token_error,
+    mark_historical_data_unavailable,
+    mark_market_data_unavailable,
+)
 from momentum_early_entry import calculate_early_entry_frame
 from momentum_score import calculate_momentum_scores_from_kite
 from portfolio_terminal_component import render_calculators_terminal, render_portfolio_terminal
@@ -49,6 +61,8 @@ from getHldgBrk import (
     _render_add_holdings_breakdown_entries_form,
     ORDER_SYNC_SKIPPED_SELLS_STATE_KEY,
     _set_holdings_breakdown_state,
+    build_holdings_breakdown_order_suggestions,
+    build_holdings_breakdown_reconciliation_suggestions,
     clean_holdings_breakdown_for_supabase,
     display_holdings_breakdown_df,
     display_exited_holdings_summary,
@@ -1220,7 +1234,31 @@ def refresh_live_ltp_for_holdings(holdings_df: pd.DataFrame, *, kite: Any | None
     try:
         if kite is None:
             kite, _, _ = bootstrap_kite_app("Zerodha Holdings")
+        if not is_market_data_available():
+            refreshed_holdings = kite.holdings()
+            refreshed_df = pd.DataFrame(refreshed_holdings)
+            if not refreshed_df.empty:
+                _cache_ltp_by_symbol(refreshed_df)
+                st.session_state["kite_holdings_df"] = refreshed_df
+                st.session_state["kite_holdings_token_rows"] = refreshed_df.to_dict(orient="records")
+                st.session_state["kite_holdings_ltp_refreshed_at"] = pd.Timestamp.now().isoformat()
+                st.session_state.pop("kite_holdings_ltp_refresh_error", None)
+                st.session_state.pop("kite_holdings_ltp_missing_symbols", None)
+                return refreshed_df
+            return holdings_df
         ltp_df = fetch_live_ltp(kite, symbols, exchange_by_symbol=exchange_by_symbol)
+        if not is_market_data_available():
+            refreshed_holdings = kite.holdings()
+            refreshed_df = pd.DataFrame(refreshed_holdings)
+            if not refreshed_df.empty:
+                _cache_ltp_by_symbol(refreshed_df)
+                st.session_state["kite_holdings_df"] = refreshed_df
+                st.session_state["kite_holdings_token_rows"] = refreshed_df.to_dict(orient="records")
+                st.session_state["kite_holdings_ltp_refreshed_at"] = pd.Timestamp.now().isoformat()
+                st.session_state.pop("kite_holdings_ltp_refresh_error", None)
+                st.session_state.pop("kite_holdings_ltp_missing_symbols", None)
+                return refreshed_df
+            return holdings_df
     except Exception as exc:
         if is_token_error(exc):
             clear_auth_state()
@@ -1376,7 +1414,11 @@ def fetch_and_display_holdings():
             instruments_df,
             exchange_by_symbol=exchange_by_symbol,
         )
-        exited_ltp_by_symbol = fetch_live_ltp_by_symbol(kite, sorted(exited_symbols_requested))
+        exited_ltp_by_symbol = (
+            fetch_live_ltp_by_symbol(kite, sorted(exited_symbols_requested))
+            if exited_symbols_requested and is_market_data_available()
+            else {}
+        )
         analytics_rows = df.to_dict(orient="records")
         exited_rows, exited_symbols = _build_exited_analytics_rows(
             exited_breakdown_df,
@@ -1418,41 +1460,55 @@ def fetch_and_display_holdings():
             _cache_ltp_by_symbol(df)
             st.session_state.setdefault("ltp_by_symbol", {}).update(exited_ltp_by_symbol)
             as_of_date = datetime.now().date().isoformat()
-            dashboard_df, day_movers_df, failed_symbols = build_price_ladder_and_day_movers_frames(
-                kite,
-                analytics_rows,
-                as_of_date,
-                symbol_key="tradingsymbol",
-                token_key="instrument_token",
-                live_ltp_by_symbol=analytics_ltp_by_symbol,
-                buy_avg_key="average_price",
-                quantity_key="quantity",
-            )
-            returns_df, _, returns_failed_symbols, _ = build_historic_dashboard_frames(
-                kite,
-                analytics_rows,
-                as_of_date,
-                symbol_key="tradingsymbol",
-                token_key="instrument_token",
-                live_ltp_by_symbol=analytics_ltp_by_symbol,
-                include_close_prices=False,
-                include_ladders=False,
-            )
-            momentum_df, momentum_failed_symbols, momentum_error = _calculate_holdings_momentum_data(
-                kite,
-                df,
-                analytics_rows,
-                as_of_date,
-                live_ltp_by_symbol=analytics_ltp_by_symbol,
-            )
-            early_entry_labels = _price_ladder_early_entry_labels_by_symbol(
-                kite,
-                analytics_rows,
-                as_of_date,
-                momentum_df,
-                symbol_key="tradingsymbol",
-                live_ltp_by_symbol=analytics_ltp_by_symbol,
-            )
+            dashboard_df = pd.DataFrame()
+            day_movers_df = pd.DataFrame()
+            failed_symbols: list[str] = []
+            returns_df = pd.DataFrame()
+            returns_failed_symbols: list[str] = []
+            momentum_df = pd.DataFrame()
+            momentum_failed_symbols: list[str] = []
+            momentum_error: str | None = None
+            early_entry_labels: dict[str, list[str]] = {}
+
+            if is_historical_data_available():
+                dashboard_df, day_movers_df, failed_symbols = build_price_ladder_and_day_movers_frames(
+                    kite,
+                    analytics_rows,
+                    as_of_date,
+                    symbol_key="tradingsymbol",
+                    token_key="instrument_token",
+                    live_ltp_by_symbol=analytics_ltp_by_symbol,
+                    buy_avg_key="average_price",
+                    quantity_key="quantity",
+                )
+            if is_historical_data_available():
+                returns_df, _, returns_failed_symbols, _ = build_historic_dashboard_frames(
+                    kite,
+                    analytics_rows,
+                    as_of_date,
+                    symbol_key="tradingsymbol",
+                    token_key="instrument_token",
+                    live_ltp_by_symbol=analytics_ltp_by_symbol,
+                    include_close_prices=False,
+                    include_ladders=False,
+                )
+            if is_historical_data_available():
+                momentum_df, momentum_failed_symbols, momentum_error = _calculate_holdings_momentum_data(
+                    kite,
+                    df,
+                    analytics_rows,
+                    as_of_date,
+                    live_ltp_by_symbol=analytics_ltp_by_symbol,
+                )
+            if is_historical_data_available():
+                early_entry_labels = _price_ladder_early_entry_labels_by_symbol(
+                    kite,
+                    analytics_rows,
+                    as_of_date,
+                    momentum_df,
+                    symbol_key="tradingsymbol",
+                    live_ltp_by_symbol=analytics_ltp_by_symbol,
+                )
             st.session_state["kite_holdings_df"] = df
             st.session_state["kite_holdings_dashboard_df"] = dashboard_df
             st.session_state["kite_holdings_day_movers_df"] = day_movers_df
@@ -1460,17 +1516,20 @@ def fetch_and_display_holdings():
             st.session_state["kite_holdings_token_rows"] = df.to_dict(orient="records")
             st.session_state["kite_holdings_analytics_token_rows"] = analytics_rows
             st.session_state["kite_holdings_as_of_date"] = as_of_date
-            st.session_state["kite_holdings_returns_df"] = returns_df
+            if is_historical_data_available():
+                st.session_state["kite_holdings_returns_df"] = returns_df
+            else:
+                st.session_state.pop("kite_holdings_returns_df", None)
             st.session_state["kite_holdings_momentum_df"] = momentum_df
             st.session_state["kite_holdings_early_entry_labels"] = early_entry_labels
             st.session_state["kite_holdings_momentum_failed_symbols"] = momentum_failed_symbols
             st.session_state["kite_holdings_exited_symbols"] = exited_symbols
             st.session_state["kite_holdings_momentum_benchmark_used"] = DEFAULT_MOMENTUM_BENCHMARK
-            if momentum_error:
+            if momentum_error and is_historical_data_available():
                 st.session_state["kite_holdings_momentum_error"] = momentum_error
             else:
                 st.session_state.pop("kite_holdings_momentum_error", None)
-            if returns_failed_symbols:
+            if returns_failed_symbols and is_historical_data_available():
                 st.session_state["kite_holdings_returns_failed_symbols"] = returns_failed_symbols
             else:
                 st.session_state.pop("kite_holdings_returns_failed_symbols", None)
@@ -1545,6 +1604,8 @@ def _calculate_holdings_momentum_data(
     live_ltp_by_symbol: dict[str, float] | None = None,
 ) -> tuple[pd.DataFrame, list[str], str | None]:
     benchmark_symbol = DEFAULT_MOMENTUM_BENCHMARK
+    if not is_historical_data_available():
+        return pd.DataFrame(), [], None
     try:
         benchmark_df = load_instrument_token_from_supabase([benchmark_symbol])
         benchmark_token_map, missing_benchmark = resolve_tokens_from_tickers([benchmark_symbol], benchmark_df)
@@ -1566,6 +1627,9 @@ def _calculate_holdings_momentum_data(
             clear_auth_state()
             st.error("Your session expired. Please login again to calculate momentum.")
             st.rerun()
+        if is_permission_error(exc):
+            mark_historical_data_unavailable()
+            return pd.DataFrame(), [], None
         return pd.DataFrame(), [], str(exc)
 
 
@@ -1580,6 +1644,8 @@ def _price_ladder_early_entry_labels_by_symbol(
     live_ltp_by_symbol: dict[str, float] | None = None,
 ) -> dict[str, list[str]]:
     """Format existing early-entry features as non-scoring price-ladder labels."""
+    if not is_historical_data_available():
+        return {}
     stock_data: dict[str, pd.DataFrame] = {}
     for row in token_rows:
         symbol = str(row.get(symbol_key) or "").strip().upper()
@@ -1589,6 +1655,9 @@ def _price_ladder_early_entry_labels_by_symbol(
         try:
             stock_data[symbol] = load_analytics_history(kite, token, as_of_date)
         except Exception as exc:
+            if is_permission_error(exc):
+                mark_historical_data_unavailable()
+                return {}
             # A stale instrument token should not prevent labels for the rest of
             # the selected basket. Authentication failures still surface above.
             if "invalid token" not in str(exc).strip().lower():
@@ -1736,6 +1805,12 @@ def _render_holdings_analytics_tab(kite_holdings_df: pd.DataFrame | None) -> Non
     mtf_symbol_set = portfolio_streamlit.mtf_symbols(kite_holdings_df)
 
     display_portfolio_day_movers_summary(kite_holdings_df)
+    if not is_historical_data_available():
+        st.info(
+            f"{PAID_HISTORICAL_DATA_MESSAGE} Portfolio day movers, Holdings, "
+            "and Holdings Breakdown remain available."
+        )
+        return
     display_period_returns_summary(returns_df)
 
     exited_error = st.session_state.get("kite_holdings_exited_error")
@@ -2014,7 +2089,7 @@ if st.session_state.get("main_navigation") in {
 }:
     st.session_state["main_navigation"] = "Upload"
 if st.session_state.get("main_navigation") not in MAIN_NAV_OPTIONS:
-    st.session_state["main_navigation"] = "Historic Data"
+    st.session_state["main_navigation"] = "Holdings"
 
 st.sidebar.markdown("**Navigation**")
 for main_nav_label in MAIN_NAV_OPTIONS:
@@ -2115,7 +2190,12 @@ if selected_main_tab == "Holdings":
                 with st.spinner("Fetching holdings and analytics..."):
                     fetch_and_display_holdings()#get holdings from kite,
             else:
-                with st.spinner("Refreshing live holdings prices..."):
+                spinner_text = (
+                    "Refreshing live holdings prices..."
+                    if is_market_data_available()
+                    else "Refreshing holdings from Kite..."
+                )
+                with st.spinner(spinner_text):
                     refresh_live_ltp_for_holdings(cached_holdings_df)
     #session state - kite_holdings_df, kite_holdings_download_filename, ltp_by_symbol
 
@@ -2138,17 +2218,17 @@ if selected_main_tab == "Holdings":
             )
             render_portfolio_terminal(snapshot, key="portfolio_terminal_component")
             ltp_refresh_error = st.session_state.get("kite_holdings_ltp_refresh_error")
-            if ltp_refresh_error:
+            if ltp_refresh_error and is_market_data_available():
                 st.warning(f"Could not refresh live LTP: {ltp_refresh_error}")
             ltp_missing_symbols = st.session_state.get("kite_holdings_ltp_missing_symbols", [])
-            if ltp_missing_symbols:
+            if ltp_missing_symbols and is_market_data_available():
                 st.warning(
                     "No live LTP returned for: "
                     + ", ".join(ltp_missing_symbols[:10])
                     + ("..." if len(ltp_missing_symbols) > 10 else "")
                 )
             failed_symbols = st.session_state.get("kite_holdings_dashboard_failed_symbols", [])
-            if failed_symbols:
+            if failed_symbols and is_historical_data_available():
                 st.warning(
                     "Could not load dashboard data for: "
                     + ", ".join(failed_symbols[:10])
@@ -2159,10 +2239,15 @@ if selected_main_tab == "Holdings":
         _render_holdings_analytics_tab(kite_holdings_df)
 
     with tab_returns:
+        if not is_historical_data_available():
+            st.info(PAID_HISTORICAL_DATA_MESSAGE)
+        elif not is_market_data_available():
+            st.info(PAID_MARKET_DATA_MESSAGE)
         if st.button(
             "Display Historical Returns",
             key="display_kite_holdings_returns",
             help="Refresh live prices and calculate returns from cached history of up to 2,000 daily candles per holding.",
+            disabled=not (is_historical_data_available() and is_market_data_available()),
         ):
             token_rows = st.session_state.get("kite_holdings_token_rows", [])
             if not token_rows:
@@ -2311,10 +2396,56 @@ if selected_main_tab == "Holdings":
                 add_message = st.session_state.pop(HOLDINGS_BREAKDOWN_ADD_MESSAGE_KEY, None)
                 if add_message:
                     st.success(add_message)
-                with st.expander("Add Breakdown Entries", expanded=False):
+                sell_order_suggestions = build_holdings_breakdown_order_suggestions(
+                    st.session_state.get(TODAY_ORDERS_STATE_KEY, []),
+                    holdings_breakdown_state_df,
+                )
+                reconciliation_suggestions = build_holdings_breakdown_reconciliation_suggestions(
+                    kite_holdings_df,
+                    holdings_breakdown_state_df,
+                    sell_order_suggestions=sell_order_suggestions,
+                )
+                suggested_frames = [
+                    frame
+                    for frame in (sell_order_suggestions, reconciliation_suggestions)
+                    if not frame.empty
+                ]
+                suggested_entries = (
+                    pd.concat(suggested_frames, ignore_index=True)
+                    if suggested_frames
+                    else pd.DataFrame()
+                )
+                if not suggested_entries.empty:
+                    suggestion_parts: list[str] = []
+                    if not sell_order_suggestions.empty:
+                        suggestion_parts.append(
+                            f"{len(sell_order_suggestions)} pending sell order row(s)"
+                        )
+                    if not reconciliation_suggestions.empty:
+                        reconciliation_symbols = sorted(
+                            {
+                                _normalized_symbol_value(symbol)
+                                for symbol in reconciliation_suggestions["Symbol"]
+                                if _normalized_symbol_value(symbol)
+                            }
+                        )
+                        suggestion_parts.append(
+                            f"{len(reconciliation_suggestions)} discrepancy row(s) across "
+                            f"{len(reconciliation_symbols)} symbol(s)"
+                        )
+                    st.warning(
+                        "Review suggested breakdown updates below: "
+                        + " and ".join(suggestion_parts)
+                        + ". Verify prices/dates and click Save entries."
+                    )
+                with st.expander(
+                    "Add Breakdown Entries",
+                    expanded=not suggested_entries.empty,
+                ):
                     try:
                         added_symbols = _render_add_holdings_breakdown_entries_form(
-                            st.session_state.get("ltp_by_symbol", {})
+                            st.session_state.get("ltp_by_symbol", {}),
+                            suggested_entries=suggested_entries,
                         )
                     except Exception as exc:
                         added_symbols = []
@@ -2380,6 +2511,12 @@ if selected_main_tab == "Alerts":
 
 
 if selected_main_tab == "Historic Data":
+    if not is_historical_data_available():
+        st.info(
+            f"{PAID_HISTORICAL_DATA_MESSAGE} Switch to Holdings, Calculators, "
+            "Alerts, or Upload for features supported on the free plan."
+        )
+        st.stop()
     if "historic_saved_tickers_input" not in st.session_state:
         st.session_state["historic_saved_tickers_input"] = st.session_state.get("historic_tickers_input", "")
     if "historic_tickers_input" not in st.session_state:
@@ -2500,38 +2637,42 @@ if selected_main_tab == "Historic Data":
                     pending_historic_ltp_tickers,
                     exchange_by_symbol=exchange_by_symbol,
                 )
-                st.session_state["historic_dashboard_df"] = _patch_historic_dashboard_ltp(
-                    st.session_state.get("historic_dashboard_df", pd.DataFrame()),
-                    live_ltp_by_symbol,
-                )
-                st.session_state["historic_day_movers_df"] = _patch_historic_day_movers_ltp(
-                    st.session_state.get("historic_day_movers_df", pd.DataFrame()),
-                    live_ltp_by_symbol,
-                )
-                st.session_state["historic_live_ltp_by_symbol"] = live_ltp_by_symbol
-                st.session_state["historic_ltp_refreshed_at"] = pd.Timestamp.now().isoformat()
-                token_rows = st.session_state.get("historic_token_rows", [])
-                if token_rows and live_ltp_by_symbol:
-                    returns_df, _, returns_failed_symbols, _ = build_historic_dashboard_frames(
-                        historic_kite,
-                        token_rows,
-                        st.session_state.get("historic_as_of_date") or datetime.now().date().isoformat(),
-                        live_ltp_by_symbol=live_ltp_by_symbol,
-                        include_close_prices=False,
-                        include_ladders=False,
-                    )
-                    st.session_state["historic_returns_df"] = returns_df
-                    if returns_failed_symbols:
-                        st.session_state["historic_returns_failed_symbols"] = returns_failed_symbols
-                    else:
-                        st.session_state.pop("historic_returns_failed_symbols", None)
-                missing_ltp_symbols = sorted(
-                    set(pending_historic_ltp_tickers) - set(live_ltp_by_symbol)
-                )
-                if missing_ltp_symbols:
-                    st.session_state["historic_ltp_missing_symbols"] = missing_ltp_symbols
-                else:
+                if not is_market_data_available():
+                    st.info(PAID_MARKET_DATA_MESSAGE)
                     st.session_state.pop("historic_ltp_missing_symbols", None)
+                else:
+                    st.session_state["historic_dashboard_df"] = _patch_historic_dashboard_ltp(
+                        st.session_state.get("historic_dashboard_df", pd.DataFrame()),
+                        live_ltp_by_symbol,
+                    )
+                    st.session_state["historic_day_movers_df"] = _patch_historic_day_movers_ltp(
+                        st.session_state.get("historic_day_movers_df", pd.DataFrame()),
+                        live_ltp_by_symbol,
+                    )
+                    st.session_state["historic_live_ltp_by_symbol"] = live_ltp_by_symbol
+                    st.session_state["historic_ltp_refreshed_at"] = pd.Timestamp.now().isoformat()
+                    token_rows = st.session_state.get("historic_token_rows", [])
+                    if token_rows and live_ltp_by_symbol:
+                        returns_df, _, returns_failed_symbols, _ = build_historic_dashboard_frames(
+                            historic_kite,
+                            token_rows,
+                            st.session_state.get("historic_as_of_date") or datetime.now().date().isoformat(),
+                            live_ltp_by_symbol=live_ltp_by_symbol,
+                            include_close_prices=False,
+                            include_ladders=False,
+                        )
+                        st.session_state["historic_returns_df"] = returns_df
+                        if returns_failed_symbols:
+                            st.session_state["historic_returns_failed_symbols"] = returns_failed_symbols
+                        else:
+                            st.session_state.pop("historic_returns_failed_symbols", None)
+                    missing_ltp_symbols = sorted(
+                        set(pending_historic_ltp_tickers) - set(live_ltp_by_symbol)
+                    )
+                    if missing_ltp_symbols:
+                        st.session_state["historic_ltp_missing_symbols"] = missing_ltp_symbols
+                    else:
+                        st.session_state.pop("historic_ltp_missing_symbols", None)
         except Exception as exc:
             if is_token_error(exc):
                 clear_auth_state()
@@ -2595,6 +2736,14 @@ if selected_main_tab == "Historic Data":
                         as_of_date,
                         live_ltp_by_symbol=live_ltp_by_symbol,
                     )
+                    if not is_historical_data_available():
+                        st.info(
+                            f"{PAID_HISTORICAL_DATA_MESSAGE} Switch to Holdings, Calculators, "
+                            "Alerts, or Upload for features supported on the free plan."
+                        )
+                        st.session_state.pop("historic_pending_tickers", None)
+                        st.session_state.pop("historic_pending_benchmark", None)
+                        st.stop()
                     returns_df, _, returns_failed_symbols, _ = build_historic_dashboard_frames(
                         historic_kite,
                         token_rows,

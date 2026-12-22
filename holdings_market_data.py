@@ -3,6 +3,11 @@ from typing import Any
 import pandas as pd
 
 from getHldgBrk import _ltp_match_symbol, _normalized_symbol_value
+from kite_auth import (
+    is_market_data_available,
+    is_permission_error,
+    mark_market_data_unavailable,
+)
 
 
 def instrument_lookup_symbols(symbols: list[str]) -> list[str]:
@@ -147,7 +152,15 @@ def fetch_live_ltp(
             instruments.append(fallback_instrument)
 
     instruments = list(dict.fromkeys(instruments))
-    data = kite.ltp(*instruments)
+    if not is_market_data_available():
+        return pd.DataFrame(columns=["Symbol", "LTP"])
+    try:
+        data = kite.ltp(*instruments)
+    except Exception as exc:
+        if is_permission_error(exc):
+            mark_market_data_unavailable()
+            return pd.DataFrame(columns=["Symbol", "LTP"])
+        raise
     rows: list[dict[str, Any]] = []
     for symbol, (exact_instrument, fallback_instrument) in quote_instrument_by_symbol.items():
         quote_data = data.get(exact_instrument)

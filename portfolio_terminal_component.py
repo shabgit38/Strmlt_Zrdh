@@ -10,7 +10,16 @@ from urllib.request import Request, urlopen
 import streamlit as st
 import streamlit.components.v1 as components
 
-from kite_auth import bootstrap_kite_app, clear_auth_state, get_secret_value, is_token_error
+from kite_auth import (
+    PAID_MARKET_DATA_MESSAGE,
+    bootstrap_kite_app,
+    clear_auth_state,
+    get_secret_value,
+    is_market_data_available,
+    is_permission_error,
+    is_token_error,
+    mark_market_data_unavailable,
+)
 
 
 _COMPONENT_DIR = Path(__file__).parent / "portfolio_terminal" / "dist"
@@ -175,15 +184,41 @@ def _fetch_calculators_live_data(request: dict[str, Any]) -> dict[str, Any]:
             if underlying:
                 instruments.append(underlying)
 
-        quotes = kite.ltp(*sorted(set(instruments))) if instruments else {}
-        if request.get("includeSpots"):
-            spot_instruments = sorted(set(_INDEX_SPOT_INSTRUMENTS.values()))
-            spot_quotes = kite.quote(*spot_instruments) if spot_instruments else {}
-            live_data["spots"] = _spots_from_quotes(spot_quotes or quotes)
-            live_data["targetOptions"] = _target_options_from_spots(
-                _target_option_contracts_for_spots(kite, live_data["spots"]),
-                live_data["spots"],
+        quotes: dict[str, Any] = {}
+        spot_quotes: dict[str, Any] = {}
+        market_data_error: str | None = None
+        if not is_market_data_available():
+            market_data_error = (
+                f"{PAID_MARKET_DATA_MESSAGE} "
+                "Open positions and contract metadata were still loaded."
             )
+        else:
+            try:
+                quotes = kite.ltp(*sorted(set(instruments))) if instruments else {}
+                if request.get("includeSpots"):
+                    spot_instruments = sorted(set(_INDEX_SPOT_INSTRUMENTS.values()))
+                    spot_quotes = kite.quote(*spot_instruments) if spot_instruments else {}
+            except Exception as quote_exc:
+                if is_token_error(quote_exc):
+                    raise
+                if is_permission_error(quote_exc):
+                    mark_market_data_unavailable()
+                    market_data_error = (
+                        f"{PAID_MARKET_DATA_MESSAGE} "
+                        "Open positions and contract metadata were still loaded."
+                    )
+                else:
+                    market_data_error = str(quote_exc)
+
+        if request.get("includeSpots"):
+            if spot_quotes or quotes:
+                live_data["spots"] = _spots_from_quotes(spot_quotes or quotes)
+                live_data["targetOptions"] = _target_options_from_spots(
+                    _target_option_contracts_for_spots(kite, live_data["spots"]),
+                    live_data["spots"],
+                )
+            elif not is_market_data_available():
+                live_data["spots"] = _missing_spots()
         if include_positions:
             live_data["positions"] = _positions_with_spot(positions, position_underlying_by_symbol, quotes)
 
@@ -217,7 +252,10 @@ def _fetch_calculators_live_data(request: dict[str, Any]) -> dict[str, Any]:
             live_data["options"][symbol] = quote_payload
 
         live_data["fetchedAt"] = st.session_state.get("kite_holdings_fetched_at")
-        live_data.pop("error", None)
+        if market_data_error:
+            live_data["error"] = market_data_error
+        else:
+            live_data.pop("error", None)
     except Exception as exc:
         if is_token_error(exc):
             clear_auth_state()

@@ -8,6 +8,13 @@ import pandas as pd
 import streamlit as st
 from kiteconnect import KiteConnect
 
+from kite_auth import (
+    is_historical_data_available,
+    is_market_data_available,
+    is_permission_error,
+    mark_historical_data_unavailable,
+    mark_market_data_unavailable,
+)
 from quant_calcs import calculate_ema
 
 
@@ -759,6 +766,9 @@ def build_historic_dashboard_frames(
     return_rows: list[dict] = []
     skipped_symbols: list[str] = []
 
+    if not is_historical_data_available():
+        return pd.DataFrame(), pd.DataFrame(), [], pd.DataFrame()
+
     for row in token_rows:
         symbol = str(row.get(symbol_key) or "").strip().upper()
         token = row.get(token_key)
@@ -768,6 +778,9 @@ def build_historic_dashboard_frames(
         try:
             analytics_df = load_analytics_history(_kite, token, as_of_date)
         except Exception as exc:
+            if is_permission_error(exc):
+                mark_historical_data_unavailable()
+                return pd.DataFrame(), pd.DataFrame(), [], pd.DataFrame()
             # One stale instrument token must not abort the complete dashboard.
             # Let authentication and transport failures reach the caller.
             if "invalid token" not in str(exc).strip().lower():
@@ -875,7 +888,10 @@ def build_price_ladder_and_day_movers_frames(
         if str(symbol).strip() and pd.notna(pd.to_numeric(ltp, errors="coerce"))
     }
 
-    if ltp_key is None and not resolved_live_ltp_by_symbol:
+    if not is_historical_data_available():
+        return pd.DataFrame(), pd.DataFrame(), []
+
+    if ltp_key is None and not resolved_live_ltp_by_symbol and is_market_data_available():
         symbols = sorted({str(row.get(symbol_key) or "").strip().upper() for row in token_rows if row.get(symbol_key)})
         if symbols:
             try:
@@ -885,7 +901,9 @@ def build_price_ladder_and_day_movers_frames(
                     for instrument, quote in quotes.items()
                     if isinstance(quote, dict) and quote.get("last_price") is not None
                 }
-            except Exception:
+            except Exception as exc:
+                if is_permission_error(exc):
+                    mark_market_data_unavailable()
                 resolved_live_ltp_by_symbol = {}
 
     for row in token_rows:
@@ -897,6 +915,9 @@ def build_price_ladder_and_day_movers_frames(
         try:
             analytics_df = load_analytics_history(_kite, token, as_of_date)
         except Exception as exc:
+            if is_permission_error(exc):
+                mark_historical_data_unavailable()
+                return pd.DataFrame(), pd.DataFrame(), []
             # One stale instrument token must not abort the complete dashboard.
             # Let authentication and transport failures reach the caller.
             if "invalid token" not in str(exc).strip().lower():

@@ -11,8 +11,19 @@ import pandas as pd
 import streamlit as st
 
 from kite_analytics import build_metric_values, calculate_distance_pct, load_analytics_history
-from kite_auth import bootstrap_kite_app, clear_auth_state, is_token_error
-from kite_auth import get_secret_value
+from kite_auth import (
+    PAID_HISTORICAL_DATA_MESSAGE,
+    PAID_MARKET_DATA_MESSAGE,
+    bootstrap_kite_app,
+    clear_auth_state,
+    get_secret_value,
+    is_historical_data_available,
+    is_market_data_available,
+    is_permission_error,
+    is_token_error,
+    mark_historical_data_unavailable,
+    mark_market_data_unavailable,
+)
 from portfolio_terminal_component import render_alerts_terminal
 
 
@@ -208,6 +219,13 @@ def _handle_alerts_request(request: dict[str, Any]) -> dict[str, Any]:
             )
         next_data["loaded"] = True
         next_data.pop("error", None)
+        plan_notes: list[str] = []
+        if not is_market_data_available():
+            plan_notes.append(PAID_MARKET_DATA_MESSAGE)
+        if not is_historical_data_available():
+            plan_notes.append(PAID_HISTORICAL_DATA_MESSAGE)
+        if plan_notes:
+            next_data["message"] = " ".join(plan_notes) + " Alerts CRUD still works."
         if not ALERTS_DEBUG_LOG_ENABLED:
             next_data.pop("fetchMeta", None)
             next_data.pop("debug", None)
@@ -230,8 +248,22 @@ def _reset_disabled_alerts(
     payload: dict[str, Any],
 ) -> dict[str, Any]:
     _log_alerts_step("Fetching disabled alerts for reset.")
+    if not is_market_data_available():
+        next_data["loaded"] = bool(previous_data.get("loaded"))
+        next_data["error"] = (
+            f"Auto-reset requires live LTP. {PAID_MARKET_DATA_MESSAGE} "
+            "Use manual Modify instead."
+        )
+        return next_data
     disabled_alerts, _ = _get_alerts_by_status(api_key, access_token, "disabled")
     disabled_alerts = enrich_alerts_with_ltp(kite, disabled_alerts) if disabled_alerts else []
+    if not is_market_data_available():
+        next_data["loaded"] = bool(previous_data.get("loaded"))
+        next_data["error"] = (
+            f"Auto-reset requires live LTP. {PAID_MARKET_DATA_MESSAGE} "
+            "Use manual Modify instead."
+        )
+        return next_data
 
     previous_alerts = list(previous_data.get("alerts") or [])
     previous_by_uuid = {
@@ -286,15 +318,22 @@ def _reset_disabled_alerts(
 
         instrument_key = (str(alert.get("lhs_exchange") or "").strip().upper(), symbol)
         if instrument_key not in analytics_by_instrument:
-            try:
-                analytics_df = load_analytics_history(kite, instrument_token, as_of_date)
-                metrics = build_metric_values(analytics_df, live_ltp=float(current_price))
-                alert["price_context"] = _format_alert_price_context(analytics_df, current_price)
-                alert["price_context_version"] = ALERTS_PRICE_CONTEXT_VERSION
-                analytics_by_instrument[instrument_key] = (metrics, None)
-            except Exception as exc:
-                _log_alerts_step(f"EMA history failed for {symbol}: {exc}")
-                analytics_by_instrument[instrument_key] = ({}, str(exc))
+            if not is_historical_data_available():
+                analytics_by_instrument[instrument_key] = ({}, PAID_HISTORICAL_DATA_MESSAGE)
+            else:
+                try:
+                    analytics_df = load_analytics_history(kite, instrument_token, as_of_date)
+                    metrics = build_metric_values(analytics_df, live_ltp=float(current_price))
+                    alert["price_context"] = _format_alert_price_context(analytics_df, current_price)
+                    alert["price_context_version"] = ALERTS_PRICE_CONTEXT_VERSION
+                    analytics_by_instrument[instrument_key] = (metrics, None)
+                except Exception as exc:
+                    if is_permission_error(exc):
+                        mark_historical_data_unavailable()
+                        analytics_by_instrument[instrument_key] = ({}, PAID_HISTORICAL_DATA_MESSAGE)
+                    else:
+                        _log_alerts_step(f"EMA history failed for {symbol}: {exc}")
+                        analytics_by_instrument[instrument_key] = ({}, str(exc))
 
         metrics, history_error = analytics_by_instrument[instrument_key]
         if history_error:
@@ -775,7 +814,21 @@ def _create_alert_with_condition_adjustment(
     instrument = _quote_instrument_for_alert(payload)
     if not instrument:
         raise RuntimeError("Cannot adjust alert trigger because the instrument is unavailable.")
-    quotes = kite.ltp(instrument)
+    if not is_market_data_available():
+        raise RuntimeError(
+            "The rule condition is already met. Auto-adjustment requires live LTP "
+            f"({PAID_MARKET_DATA_MESSAGE}) — please adjust the trigger price manually."
+        )
+    try:
+        quotes = kite.ltp(instrument)
+    except Exception as exc:
+        if is_permission_error(exc):
+            mark_market_data_unavailable()
+            raise RuntimeError(
+                "The rule condition is already met. Auto-adjustment requires live LTP "
+                f"({PAID_MARKET_DATA_MESSAGE}) — please adjust the trigger price manually."
+            ) from exc
+        raise
     quote = quotes.get(instrument, {}) if isinstance(quotes, dict) else {}
     current_price = pd.to_numeric(quote.get("last_price"), errors="coerce") if isinstance(quote, dict) else float("nan")
     if pd.isna(current_price) or not math.isfinite(float(current_price)) or float(current_price) <= 0:
@@ -817,14 +870,22 @@ def enrich_alerts_with_ltp(kite: Any, alerts: list[dict[str, Any]]) -> list[dict
             if _quote_instrument_for_alert(alert)
         }
     )
-    try:
-        _log_alerts_step(f"Fetching LTP for {len(instruments)} alert instrument(s).")
-        quotes = kite.ltp(*instruments) if instruments else {}
-        _log_alerts_step(f"Received LTP quotes for {len(quotes) if isinstance(quotes, dict) else 0} instrument(s).")
-    except Exception as exc:
-        st.session_state["kite_alerts_ltp_error"] = str(exc)
-        _log_alerts_step(f"LTP enrichment failed; continuing without LTP: {exc}")
+    if not is_market_data_available():
+        st.session_state["kite_alerts_ltp_error"] = PAID_MARKET_DATA_MESSAGE
         quotes = {}
+    else:
+        try:
+            _log_alerts_step(f"Fetching LTP for {len(instruments)} alert instrument(s).")
+            quotes = kite.ltp(*instruments) if instruments else {}
+            _log_alerts_step(f"Received LTP quotes for {len(quotes) if isinstance(quotes, dict) else 0} instrument(s).")
+        except Exception as exc:
+            if is_permission_error(exc):
+                mark_market_data_unavailable()
+                st.session_state["kite_alerts_ltp_error"] = PAID_MARKET_DATA_MESSAGE
+            else:
+                st.session_state["kite_alerts_ltp_error"] = str(exc)
+            _log_alerts_step(f"LTP enrichment failed; continuing without LTP: {exc}")
+            quotes = {}
 
     enriched_alerts: list[dict[str, Any]] = []
     for alert in alerts:
@@ -868,6 +929,10 @@ def enrich_alerts_with_price_context(
         _log_alerts_step("Reused cached price context for all existing alert UUIDs.")
         return enriched_alerts
 
+    if not is_historical_data_available():
+        st.session_state["kite_alerts_price_context_error"] = PAID_HISTORICAL_DATA_MESSAGE
+        return enriched_alerts
+
     symbols = sorted(
         {
             str(enriched_alerts[index].get("lhs_tradingsymbol") or "").strip().upper()
@@ -898,6 +963,10 @@ def enrich_alerts_with_price_context(
             next_alert["price_context"] = _format_alert_price_context(analytics_df, next_alert.get("ltp"))
             next_alert["price_context_version"] = ALERTS_PRICE_CONTEXT_VERSION
         except Exception as exc:
+            if is_permission_error(exc):
+                mark_historical_data_unavailable()
+                st.session_state["kite_alerts_price_context_error"] = PAID_HISTORICAL_DATA_MESSAGE
+                break
             next_alert["price_context"] = None
             _log_alerts_step(
                 f"Price context failed for {next_alert.get('lhs_tradingsymbol') or '-'}; continuing: {exc}"

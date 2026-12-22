@@ -7,8 +7,9 @@ from kiteconnect import KiteConnect
 #common utilities for authenticating with Kite and handling token errors across multiple app
 
 try:
-    from kiteconnect.exceptions import TokenException
+    from kiteconnect.exceptions import PermissionException, TokenException
 except ImportError:  # pragma: no cover - depends on kiteconnect version
+    PermissionException = None
     TokenException = None
 
 try:
@@ -18,6 +19,15 @@ except ImportError:  # pragma: no cover - older Streamlit versions
 
 
 logger = logging.getLogger(__name__)
+
+KITE_MARKET_DATA_AVAILABLE_KEY = "kite_market_data_available"
+KITE_HISTORICAL_DATA_AVAILABLE_KEY = "kite_historical_data_available"
+PAID_MARKET_DATA_MESSAGE = (
+    "Live market quotes (LTP/Quote) require the paid Kite Connect plan."
+)
+PAID_HISTORICAL_DATA_MESSAGE = (
+    "Historical candle data requires the paid Kite Connect plan."
+)
 
 
 def get_secret_value(secret_name: str) -> str:
@@ -48,9 +58,60 @@ def is_token_error(exc: Exception) -> bool:
     return "token" in exc_name or "session" in exc_name
 
 
+def is_permission_error(exc: Exception) -> bool:
+    """Detect Kite plan/endpoint permission errors (e.g. free Personal plan calling paid APIs)."""
+    if PermissionException is not None and isinstance(exc, PermissionException):
+        return True
+
+    exc_name = exc.__class__.__name__.lower()
+    if "permission" in exc_name:
+        return True
+
+    message = str(exc).lower()
+    return "insufficient permission" in message or "not permitted" in message
+
+
+def get_configured_kite_plan() -> str:
+    """Return 'free', 'paid', or 'auto' from KITE_API_PLAN secret/env."""
+    try:
+        raw_value = get_secret_value("KITE_API_PLAN")
+    except OSError:
+        raw_value = os.getenv("KITE_API_PLAN", "")
+    value = str(raw_value or "").strip().lower()
+    if value in {"free", "paid"}:
+        return value
+    return "auto"
+
+
+def is_market_data_available() -> bool:
+    """Return False when configured as free or after a quote/LTP permission error in this session."""
+    if get_configured_kite_plan() == "free":
+        return False
+    return bool(st.session_state.get(KITE_MARKET_DATA_AVAILABLE_KEY, True))
+
+
+def is_historical_data_available() -> bool:
+    """Return False when configured as free or after a historical-data permission error in this session."""
+    if get_configured_kite_plan() == "free":
+        return False
+    return bool(st.session_state.get(KITE_HISTORICAL_DATA_AVAILABLE_KEY, True))
+
+
+def mark_market_data_unavailable() -> None:
+    """Cache that paid quote/LTP endpoints are unavailable for this session."""
+    st.session_state[KITE_MARKET_DATA_AVAILABLE_KEY] = False
+
+
+def mark_historical_data_unavailable() -> None:
+    """Cache that paid historical candle endpoints are unavailable for this session."""
+    st.session_state[KITE_HISTORICAL_DATA_AVAILABLE_KEY] = False
+
+
 def clear_auth_state() -> None:
     """Remove any local auth state before forcing a fresh login."""
     st.session_state.pop("access_token", None)
+    st.session_state.pop(KITE_MARKET_DATA_AVAILABLE_KEY, None)
+    st.session_state.pop(KITE_HISTORICAL_DATA_AVAILABLE_KEY, None)
     st.query_params.clear()
 
 
