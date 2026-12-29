@@ -2013,13 +2013,40 @@ def plan_breakdown_edits(
                     f"{record['symbol']}: Total Qty and Buy Avg are calculated from its batches. "
                     "Edit the batches instead."
                 )
-            if "holding_status" in changes and _is_exited_status(
-                record["holding_status"]
-            ) != _is_exited_status(originals[record["id"]]["holding_status"]):
-                errors.append(
-                    f"{record['symbol']}: the summary becomes Exited, or active again, from its "
-                    "batches. Change the Status of the batches instead."
-                )
+            own_batches = [
+                batch
+                for rows in batches.values()
+                for batch in rows
+                if batch["id"] in batch_ids_by_summary[record["id"]]
+            ]
+            is_exited = _is_exited_status(record["holding_status"])
+            if own_batches and "holding_status" in changes and is_exited != _is_exited_status(
+                originals[record["id"]]["holding_status"]
+            ):
+                if is_exited != (not _held(own_batches)):
+                    errors.append(
+                        f"{record['symbol']}: the summary can't be Exited while it has held batches. "
+                        "Mark those batches Exited first."
+                        if is_exited
+                        else f"{record['symbol']}: all batches of this summary are Exited, so it can't "
+                        "be held. Change the Status of a batch first."
+                    )
+                elif is_exited:
+                    # Recalculating marks it Exited and also clears its quantity and amounts.
+                    del changes["holding_status"]
+                    if not changes:
+                        del updates[record["id"]]
+                    recalculate.add(record["symbol"])
+            if "trade_type" in changes:
+                batch_types = {
+                    _summary_type(batch["trade_type"]) for batch in _held(own_batches) or own_batches
+                } - {""}
+                if batch_types and _summary_type(record["trade_type"]) not in {"", *batch_types}:
+                    errors.append(
+                        f"{record['symbol']}: the summary's Trade Type is {record['trade_type']}, but "
+                        f"its batches are {', '.join(sorted(batch_types))}. Use the same type on both."
+                    )
+                recalculate.add(record["symbol"])
     return {
         "updates": updates,
         "inserts": inserts,
@@ -2457,7 +2484,7 @@ def _render_breakdown_symbol(
                     key=f"{group_id}_{name}",
                     is_summary=name == "summary",
                     # These are calculated from the batches when there are any.
-                    locked=("Total Qty", "Buy Avg", "Trade Type") if is_calculated else (),
+                    locked=("Total Qty", "Buy Avg") if is_calculated else (),
                 )
             changes.update(collect_breakdown_row_edits(rows_df, edited_df))
             with action_col:

@@ -858,6 +858,54 @@ class SharedSaveTests(unittest.TestCase):
         plan = getHldgBrk.plan_symbol_save(original, {}, "ABC", table.load(["ABC"]))
         self.assertFalse(plan["updates"] or plan["recalculate"])
 
+    def save_symbol(self, table, changes):
+        original = getHldgBrk.build_breakdown_editor_rows(table.load())
+        plan = getHldgBrk.plan_symbol_save(original, changes, "ABC", table.load(["ABC"]))
+        if not plan["errors"]:
+            update = table.update
+            with patch.object(table, "update", lambda key, record: update(int(key), record)):
+                table.run(getHldgBrk.save_breakdown_edits, original, plan, {})
+        return " ".join(plan["errors"])
+
+    def test_summary_status_and_type_can_be_typed_when_they_match_the_batches(self):
+        for total in (0, 15):  # A summary left with an old quantity is cleared too.
+            with self.subTest(total=total):
+                table = FakeBreakdownTable(
+                    [
+                        summary_row(total, holding_status="", trade_type=None),
+                        batch_row(5, 242.0, **exited(5)), batch_row(10, 85.5, **exited(10)),
+                    ]
+                )
+                changes = {
+                    "1": {"Status": "Exited", "Trade Type": "CNC"},
+                    "2": {"Trade Type": "CNC"},
+                    "3": {"Trade Type": "CNC"},
+                }
+                self.assertEqual(self.save_symbol(table, changes), "")
+                self.assertEqual(self.summaries(table), [("CNC", 0, 0.0, "Exited")])
+                self.assertEqual([row["trade_type"] for row in table.rows], ["CNC"] * 3)
+                self.assertIn("so it can't be held", self.save_symbol(table, {"1": {"Status": "Hldg"}}))
+
+    def test_summary_can_be_exited_together_with_its_last_batch(self):
+        table = FakeBreakdownTable([summary_row(5, trade_type="CNC"), batch_row(5, 100.0, trade_type="CNC")])
+        exit_values = {
+            "Status": "Exited", "Exit Date": "2026-03-01", "Exit Qty": 5, "Exit Price": 150.0,
+        }
+        self.assertIn("while it has held batches", self.save_symbol(table, {"1": {"Status": "Exited"}}))
+        self.assertEqual(self.save_symbol(table, {"1": {"Status": "Exited"}, "2": exit_values}), "")
+        self.assertEqual(self.summaries(table), [("CNC", 0, 0.0, "Exited")])
+        self.assertEqual(self.save_symbol(table, {"1": {"Status": "Hldg"}, "2": {"Status": "Hldg"}}), "")
+        self.assertEqual(self.summaries(table), [("CNC", 5, 100.0, "Hldg")])
+
+    def test_summary_type_must_match_its_batches(self):
+        table = FakeBreakdownTable([summary_row(5, trade_type="CNC"), batch_row(5, 100.0, trade_type="CNC")])
+        self.assertIn("its batches are CNC", self.save_symbol(table, {"1": {"Trade Type": "MTF"}}))
+        self.assertEqual(self.save_symbol(table, {"1": {"Trade Type": None}}), "")
+        self.assertEqual(self.summaries(table), [("CNC", 5, 100.0, "Hldg")])
+        changes = {"1": {"Trade Type": "mtf"}, "2": {"Trade Type": "mtf"}}
+        self.assertEqual(self.save_symbol(table, changes), "")
+        self.assertEqual(self.summaries(table), [("MTF", 5, 100.0, "Hldg")])
+
     def test_one_invalid_row_blocks_the_stocks_save(self):
         table = FakeBreakdownTable([summary_row(8), batch_row(5, 100.0), batch_row(3, 90.0)])
         original = getHldgBrk.build_breakdown_editor_rows(table.load())
@@ -1098,7 +1146,7 @@ class BreakdownEditorTests(unittest.TestCase):
 
     def test_exited_status_keeps_its_meaning(self):
         self.assertIn("Exited needs an Exit Date", self.errors(self.edit(2, Status="exited")))
-        self.assertIn("from its batches", self.errors(self.edit(1, Status="EXITED")))
+        self.assertIn("while it has held batches", self.errors(self.edit(1, Status="EXITED")))
         self.assertIn("set Status to Exited", self.errors(self.edit(2, Status="Hold", Exit_Price=5.0)))
         self.save(
             self.edit(2, Status="EXITED", Exit_Date=pd.Timestamp("2026-03-01"), Exit_Qty=10, Exit_Price=150.0)
