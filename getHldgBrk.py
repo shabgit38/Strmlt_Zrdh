@@ -1703,9 +1703,11 @@ def build_breakdown_editor_rows(
         else:
             editor_df[column] = values.fillna("").astype(str)
 
-    # Rows saved without a status show the one that follows from their shares.
-    statuses = _missing_statuses(source_df)
-    editor_df["Status"] = editor_df["Status"].where(editor_df["Status"].ne(""), statuses)
+    # Show these exactly as stored; edits are still compared in their usual form.
+    for column in ("Status", "Trade Type"):
+        editor_df[column] = source_df.get(BREAKDOWN_EDITOR_FIELDS[column][0], blank).apply(
+            lambda value: str(_json_safe_value(value) or "").strip()
+        )
 
     held_quantity = editor_df["Exit Qty"].where(
         editor_df["Status"].apply(_is_exited_status), editor_df["Batch Qty"]
@@ -2087,8 +2089,6 @@ def save_breakdown_edits(
     for row_id, changes in plan["updates"].items():
         record = dict(changes)
         values = {**saved_records[row_id], **changes}
-        # The status shown may not be stored yet.
-        record.setdefault("holding_status", values["holding_status"])
         if amount_fields & set(changes) and not (
             _is_exited_status(values["holding_status"])
             and None in (values["exit_qty"], values["exit_price"])
@@ -2352,8 +2352,8 @@ def plan_symbol_save(
 ) -> dict[str, Any]:
     """Plan one save for all of a stock's edited rows.
 
-    It also stores statuses that were only worked out for display, and corrects summaries that
-    don't match their batches. symbol_df has the stock's rows as saved.
+    It also corrects summaries that don't match their batches. symbol_df has the stock's rows as
+    saved.
     """
     if not any({"Symbol", "ISIN"} & set(values) for values in changes.values()):
         # Other stocks only matter when a row moves to another symbol or ISIN.
@@ -2369,11 +2369,6 @@ def plan_symbol_save(
     plan = plan_breakdown_edits(original_df, edited_df, today_order_ids)
     if symbol_df.empty:
         return plan
-    row_ids = symbol_df["id"].map(_breakdown_row_key)
-    for row_id, status in zip(row_ids, _missing_statuses(symbol_df)):
-        if status and row_id not in plan["updates"]:
-            plan["updates"][row_id] = {}  # Saving any row stores the status it shows.
-            plan["symbols"].add(symbol)
     if not _summary_matches_batches(symbol_df):
         plan["recalculate"].add(symbol)
         plan["symbols"].add(symbol)
@@ -2442,13 +2437,7 @@ def _render_breakdown_symbol(
     """Show all of a stock's summaries and batches with one save for every edit."""
     kept_changes = st.session_state.get(BREAKDOWN_EDITOR_EDITS_KEY, {}).get(symbol, {})
     mode, target = st.session_state.get(BREAKDOWN_EDITOR_ACTION_KEY, (None, None))
-    suggested = {
-        _breakdown_row_key(row["_row_id"]): {"Trade Type": row["Trade Type"]}
-        for _, row in blanks_df.iterrows()
-        if row["Trade Type"]
-    }
     changes: dict[str, dict[str, Any]] = {}
-    shown_suggestion = False
     for summary_df, batches_df in groups:
         group_df = pd.concat([summary_df, batches_df])
         group_id = group_df.iloc[0][BREAKDOWN_EDITOR_ID_COLUMN]
@@ -2461,24 +2450,15 @@ def _render_breakdown_symbol(
                 st.info(f"No {name} row found." if name == "summary" else "No batch rows found.")
                 continue
             is_calculated = name == "summary" and len(batches_df) > 0
-            prefilled = {
-                row_id: {
-                    # A held summary takes its trade type from its batches.
-                    **({} if is_calculated and not is_exited else suggested.get(row_id, {})),
-                    **kept_changes.get(row_id, {}),
-                }
-                for row_id in rows_df[BREAKDOWN_EDITOR_ID_COLUMN]
-            }
             grid_col, action_col = st.columns(BREAKDOWN_EDITOR_LAYOUT)
             with grid_col:
                 edited_df = _breakdown_grid(
-                    restore_breakdown_row_edits(rows_df, prefilled),
+                    restore_breakdown_row_edits(rows_df, kept_changes),
                     key=f"{group_id}_{name}",
                     is_summary=name == "summary",
                     # These are calculated from the batches when there are any.
                     locked=("Total Qty", "Buy Avg", "Trade Type") if is_calculated else (),
                 )
-            shown_suggestion |= any("Trade Type" in values for values in prefilled.values())
             changes.update(collect_breakdown_row_edits(rows_df, edited_df))
             with action_col:
                 st.html('<div style="height:28px"></div>')
@@ -2532,8 +2512,6 @@ def _render_breakdown_symbol(
     summary_note = _summary_update_note(symbol, symbol_df)
     if summary_note:
         st.info(summary_note)
-    if shown_suggestion and suggested:
-        st.caption("Blank trade types show a suggested value. It is stored when you save.")
     plan = plan_symbol_save(original_df, changes, symbol, symbol_df, today_order_ids)
     if changes:
         for error in plan["errors"]:
@@ -2764,8 +2742,8 @@ def render_breakdown_editor(
             _saved_rows(symbols), holdings_df if holdings_df is not None else pd.DataFrame()
         )
         if holdings_df is None:
-            # Kite's MTF quantities are needed before suggesting a type.
-            blanks_df["Trade Type"] = ""
+            # Without Kite's quantities there is nothing to compare MTF shares with.
+            blanks_df.loc[blanks_df["Note"].str.contains("Kite"), "Note"] = ""
         return blanks_df
 
     groups_by_symbol: dict[str, list[tuple[pd.DataFrame, pd.DataFrame]]] = {}
@@ -2795,8 +2773,6 @@ def render_breakdown_editor(
         "Double-click a cell to edit it, then press the stock's Save button. "
         "Save your changes before you move to another page."
     )
-    if holdings_df is None:
-        st.caption("Click Fetch Holdings to get suggested values for blank trade types.")
     start = (page - 1) * BREAKDOWN_EDITOR_PAGE_SIZE
     shown_symbols = symbols[start : start + BREAKDOWN_EDITOR_PAGE_SIZE]
     if not shown_symbols:

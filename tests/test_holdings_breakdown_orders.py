@@ -837,7 +837,7 @@ class SharedSaveTests(unittest.TestCase):
         other = [dict(row) for row in table.rows[4:]]
         original = getHldgBrk.build_breakdown_editor_rows(table.load())
         changes = {
-            "2": {"Trade Type": "CNC", "Batch Qty": 6},
+            "2": {"Trade Type": "CNC", "Batch Qty": 6, "Status": "hldg"},
             "3": {"Trade Type": "MTF"},
             "4": {"Trade Type": "CNC"},
         }
@@ -850,8 +850,8 @@ class SharedSaveTests(unittest.TestCase):
         self.assertEqual(self.summaries(table)[0], ("CNC", 6, 100.0, "Hldg"))
         self.assertEqual(self.summaries(table)[2], ("MTF", 3, 90.0, "Hldg"))
         self.assertEqual(
-            [(row["trade_type"], row["holding_status"]) for row in table.rows[1:4]],
-            [("CNC", "Hldg"), ("MTF", "Hldg"), ("CNC", "Exited")],
+            [(row["trade_type"], row.get("holding_status")) for row in table.rows[1:4]],
+            [("CNC", "Hldg"), ("MTF", None), ("CNC", "Exited")],
         )
         self.assertEqual(table.rows[4:6], other)
         original = getHldgBrk.build_breakdown_editor_rows(table.load())
@@ -1027,16 +1027,17 @@ class BreakdownEditorTests(unittest.TestCase):
         self.assertEqual(self.table.summary("ABC")["total_qty"], 15)
         self.assertIsNone(self.row(2)["exit_price"])
 
-    def test_blank_status_is_shown_as_held_and_stored_on_save(self):
+    def test_status_and_trade_type_are_shown_as_stored(self):
         self.use(
-            summary_row(10), batch_row(10, 100.0),
-            {**summary_row(0), "symbol": "NONE"},
-            {**summary_row(2, holding_status="Review"), "symbol": "OWN"},
-            {**summary_row(0, holding_status="Exited"), "symbol": "SOLD"},
+            summary_row(10), batch_row(10, 100.0, trade_type="mtf", holding_status="HLDG"),
+            {**summary_row(0, holding_status="Exited\r\n", trade_type="CNC"), "symbol": "SOLD"},
         )
-        self.assertEqual(self.original["Status"].tolist(), ["Hldg", "Hldg", "", "Review", "Exited"])
+        self.assertEqual(self.original["Status"].tolist(), ["", "HLDG", "Exited"])
+        self.assertEqual(self.original["Trade Type"].tolist(), ["", "mtf", "CNC"])
+        self.assertEqual(getHldgBrk.collect_breakdown_row_edits(self.original, self.original), {})
+        self.use(summary_row(10), batch_row(10, 100.0))
         self.save(self.edit(2, Sector="Banks"))
-        self.assertEqual((self.row(2)["sector"], self.row(2)["holding_status"]), ("Banks", "Hldg"))
+        self.assertEqual((self.row(2)["sector"], self.row(2).get("holding_status")), ("Banks", None))
 
     def test_missing_status_follows_from_shares_and_batches(self):
         self.use(
@@ -1046,7 +1047,6 @@ class BreakdownEditorTests(unittest.TestCase):
             {**summary_row(3, holding_status="Exited\r\n"), "symbol": "TYPED"},
             {**summary_row(3, holding_status="HLDG"), "symbol": "UPPER"},
         )
-        self.assertEqual(self.original["Status"].tolist(), ["Exited", "Exited", "Hldg", "", "Exited", "Hldg"])
         blanks_df = getHldgBrk.plan_breakdown_blanks(self.table.load(), pd.DataFrame()).set_index("_row_id")
         self.assertEqual(blanks_df.loc[[1, 3, 4], "Status"].tolist(), ["Exited", "Hldg", ""])
         self.assertIn("exit details but no status", blanks_df.loc[4, "Note"])
