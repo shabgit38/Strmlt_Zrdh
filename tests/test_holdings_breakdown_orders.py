@@ -411,10 +411,6 @@ class FakeBreakdownTable:
             [row for row in self.rows if symbols is None or row["symbol"] in symbols], columns=columns
         )
 
-    def update_many(self, row_ids, record):
-        for row_id in row_ids:
-            self.update(row_id, record)
-
     def upload(self, *rows):
         df = getHldgBrk.clean_holdings_breakdown_for_supabase(pd.DataFrame(rows))
         return self.run(
@@ -444,7 +440,6 @@ class FakeBreakdownTable:
             patch.object(getHldgBrk, "load_holdings_breakdown_for_symbols", self.load),
             patch.object(getHldgBrk, "insert_holdings_breakdown_row", self.insert),
             patch.object(getHldgBrk, "update_holdings_breakdown_row", self.update),
-            patch.object(getHldgBrk, "update_holdings_breakdown_rows", self.update_many),
             patch.object(getHldgBrk, "delete_holdings_breakdown_row", self.delete),
             patch.object(getHldgBrk, "sync_exited_holdings_index", return_value=0),
         ):
@@ -677,12 +672,15 @@ class SharedSaveTests(unittest.TestCase):
                         batch_row(3, 90.0, trade_type="MTF"),
                     ]
                 )
-                self.assertEqual(getHldgBrk.plan_summary_splits(table.load())["Symbol"].tolist(), ["ABC"])
+                self.assertIn(
+                    "After saving: CNC 6 @ 83.33, MTF 3 @ 90.00",
+                    getHldgBrk._summary_update_note("ABC", table.load()).replace("MTF 3 @ 90.00, CNC 6 @ 83.33", "CNC 6 @ 83.33, MTF 3 @ 90.00"),
+                )
                 table.run(getHldgBrk.write_breakdown_rows, {}, recalculate={"ABC"})
                 self.assertEqual(
                     [row[:2] for row in sorted(self.summaries(table))], [("CNC", 6), ("MTF", 3)]
                 )
-                self.assertTrue(getHldgBrk.plan_summary_splits(table.load()).empty)
+                self.assertEqual(getHldgBrk._summary_update_note("ABC", table.load()), "")
                 self.assertTrue(getHldgBrk._summary_matches_batches(table.load()))
                 groups = getHldgBrk.group_breakdown_rows(getHldgBrk.build_breakdown_editor_rows(table.load()))
                 self.assertEqual(sorted(len(batches) for _, _, batches in groups), [1, 2])
@@ -824,13 +822,48 @@ class SharedSaveTests(unittest.TestCase):
         holdings_df = pd.DataFrame([{"tradingsymbol": "MIX", "quantity": 0, "mtf": {"quantity": 4}}])
         blanks_df = getHldgBrk.plan_breakdown_blanks(table.load(), holdings_df)
         self.assertNotIn("OWN", set(blanks_df["Symbol"]))
-        table.run(getHldgBrk.fill_breakdown_blanks, blanks_df, holdings_df)
-        values = [(row["symbol"], row.get("trade_type"), row.get("holding_status")) for row in table.rows]
-        self.assertEqual(
-            values,
-            [("ABC", "CNC", "Hldg")] * 2 + [("MIX", None, "Hldg")] * 2 + [("OWN", "SWING", "Review")] * 2
-            + [("OPT", None, "Hldg"), ("OLD", "CNC", "Exited")],
+        values = blanks_df.set_index("_row_id")
+        self.assertEqual(values.loc[[1, 2, 3, 4], "Trade Type"].tolist(), ["CNC", "CNC", "", ""])
+        self.assertIn("Kite has 4 MTF", values.loc[4, "Note"])
+        self.assertEqual(values.loc[[7, 8], "Trade Type"].tolist(), ["", "CNC"])
+
+    def test_one_save_stores_all_of_a_stocks_rows(self):
+        table = FakeBreakdownTable(
+            [
+                summary_row(9), batch_row(5, 100.0), batch_row(3, 90.0), batch_row(1, 80.0, **exited(1)),
+                {**summary_row(2), "symbol": "OTHER"}, {**batch_row(2, 10.0), "symbol": "OTHER"},
+            ]
         )
+        other = [dict(row) for row in table.rows[4:]]
+        original = getHldgBrk.build_breakdown_editor_rows(table.load())
+        changes = {
+            "2": {"Trade Type": "CNC", "Batch Qty": 6},
+            "3": {"Trade Type": "MTF"},
+            "4": {"Trade Type": "CNC"},
+        }
+        plan = getHldgBrk.plan_symbol_save(original, changes, "ABC", table.load(["ABC"]))
+        self.assertEqual((plan["errors"], plan["symbols"]), ([], {"ABC"}))
+        table.update = lambda key, record: next(
+            row for row in table.rows if row["id"] == int(key)
+        ).update(record)
+        table.run(getHldgBrk.save_breakdown_edits, original, plan, {})
+        self.assertEqual(self.summaries(table)[0], ("CNC", 6, 100.0, "Hldg"))
+        self.assertEqual(self.summaries(table)[2], ("MTF", 3, 90.0, "Hldg"))
+        self.assertEqual(
+            [(row["trade_type"], row["holding_status"]) for row in table.rows[1:4]],
+            [("CNC", "Hldg"), ("MTF", "Hldg"), ("CNC", "Exited")],
+        )
+        self.assertEqual(table.rows[4:6], other)
+        original = getHldgBrk.build_breakdown_editor_rows(table.load())
+        plan = getHldgBrk.plan_symbol_save(original, {}, "ABC", table.load(["ABC"]))
+        self.assertFalse(plan["updates"] or plan["recalculate"])
+
+    def test_one_invalid_row_blocks_the_stocks_save(self):
+        table = FakeBreakdownTable([summary_row(8), batch_row(5, 100.0), batch_row(3, 90.0)])
+        original = getHldgBrk.build_breakdown_editor_rows(table.load())
+        changes = {"2": {"Batch Qty": 6}, "3": {"Batch Qty": 0}}
+        plan = getHldgBrk.plan_symbol_save(original, changes, "ABC", table.load())
+        self.assertIn("whole Batch Qty above 0", " ".join(plan["errors"]))
 
 
 class KiteComparisonTests(unittest.TestCase):
@@ -993,6 +1026,61 @@ class BreakdownEditorTests(unittest.TestCase):
         self.save(self.edit(2, Status=None))
         self.assertEqual(self.table.summary("ABC")["total_qty"], 15)
         self.assertIsNone(self.row(2)["exit_price"])
+
+    def test_blank_status_is_shown_as_held_and_stored_on_save(self):
+        self.use(
+            summary_row(10), batch_row(10, 100.0),
+            {**summary_row(0), "symbol": "NONE"},
+            {**summary_row(2, holding_status="Review"), "symbol": "OWN"},
+            {**summary_row(0, holding_status="Exited"), "symbol": "SOLD"},
+        )
+        self.assertEqual(self.original["Status"].tolist(), ["Hldg", "Hldg", "", "Review", "Exited"])
+        self.save(self.edit(2, Sector="Banks"))
+        self.assertEqual((self.row(2)["sector"], self.row(2)["holding_status"]), ("Banks", "Hldg"))
+
+    def test_missing_status_follows_from_shares_and_batches(self):
+        self.use(
+            summary_row(0, holding_status=""), batch_row(4, 100.0, **exited(4)),
+            {**summary_row(5), "symbol": "SOLD"},
+            {**batch_row(5, 100.0, exit_qty=5, exit_price=9.0, exit_date="2026-02-01"), "symbol": "SOLD"},
+            {**summary_row(3, holding_status="Exited\r\n"), "symbol": "TYPED"},
+            {**summary_row(3, holding_status="HLDG"), "symbol": "UPPER"},
+        )
+        self.assertEqual(self.original["Status"].tolist(), ["Exited", "Exited", "Hldg", "", "Exited", "Hldg"])
+        blanks_df = getHldgBrk.plan_breakdown_blanks(self.table.load(), pd.DataFrame()).set_index("_row_id")
+        self.assertEqual(blanks_df.loc[[1, 3, 4], "Status"].tolist(), ["Exited", "Hldg", ""])
+        self.assertIn("exit details but no status", blanks_df.loc[4, "Note"])
+
+    def test_usual_terms_are_accepted_in_any_case(self):
+        for change in (str.lower, str.upper, str.title):
+            for term in ("CNC", "MTF", "BONUS"):
+                with self.subTest(change(term)):
+                    self.setUp()
+                    self.save(self.edit(2, Trade_Type=change(term)))
+                    self.assertEqual(self.row(2)["trade_type"], term)
+            with self.subTest(change("hldg")):
+                self.setUp()
+                self.save(self.edit(2, Status=change("hldg"), Sector="Banks"))
+                self.assertEqual(self.row(2)["holding_status"], "Hldg")
+                self.assertEqual(getHldgBrk._held_status(change("hldg")), "Hldg")
+            with self.subTest(change("exited")):
+                self.setUp()
+                self.save(
+                    self.edit(2, Status=change("exited"), Exit_Date=pd.Timestamp("2026-03-01"), Exit_Qty=10, Exit_Price=1.0)
+                )
+                self.assertEqual(self.row(2)["holding_status"], "Exited")
+
+    def test_saved_lower_case_terms_are_understood(self):
+        table = FakeBreakdownTable(
+            [
+                summary_row(5, trade_type="mtf", holding_status="hldg"),
+                batch_row(5, 100.0, trade_type="mtf", holding_status="HLDG"),
+                batch_row(2, 90.0, trade_type="cnc", **{**exited(2), "holding_status": "exited"}),
+            ]
+        )
+        table.sync([make_order("o1", "SELL", 2, 120.0, product="MTF")])
+        self.assertEqual((table.rows[0]["total_qty"], table.rows[0]["holding_status"]), (3, "Hldg"))
+        self.assertEqual((table.rows[1]["batch_qty"], len(table.rows)), (3, 3))
 
     def test_status_accepts_any_text(self):
         self.save(self.edit(2, Status=" Long term "))

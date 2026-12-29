@@ -72,6 +72,7 @@ BREAKDOWN_ORDER_TIMESTAMP_COLUMN = "Order Timestamp"
 BREAKDOWN_BATCH_ID_COLUMN = "Batch ID"
 BREAKDOWN_EDITOR_VISIBLE_KEY = "holdings_breakdown_editor_visible"
 BREAKDOWN_EDITOR_MESSAGE_KEY = "holdings_breakdown_editor_message"
+BREAKDOWN_EDITOR_RELOAD_KEY = "holdings_breakdown_editor_reload"
 BREAKDOWN_EDITOR_ID_COLUMN = "_row_id"
 BREAKDOWN_EDITOR_FIELDS = {
     "Symbol": ("symbol", "code"),
@@ -336,6 +337,8 @@ def _holdings_upload_patch(
     """Return the uploaded values that differ; blank cells never erase saved values."""
     existing_safe = _supabase_write_record(existing_record)
     uploaded_safe = _supabase_write_record(uploaded_record)
+    if "trade_type" in uploaded_safe:
+        uploaded_safe["trade_type"] = _trade_type(uploaded_safe["trade_type"]) or None
     if update_columns is not None:
         uploaded_safe = _filter_record_columns(uploaded_safe, update_columns)
     return {
@@ -390,7 +393,8 @@ def _is_exited_status(value: Any) -> bool:
 def _held_status(value: Any) -> str:
     """Return the status of shares still held: the user's own text, or Hldg."""
     text = str(_json_safe_value(value) or "").strip()
-    return HELD_STATUS if not text or _is_exited_status(text) else text
+    is_usual = text.upper() in {"", "EXITED", HELD_STATUS.upper()}
+    return HELD_STATUS if is_usual else text
 
 
 def _trade_type(value: Any) -> str:
@@ -1699,6 +1703,10 @@ def build_breakdown_editor_rows(
         else:
             editor_df[column] = values.fillna("").astype(str)
 
+    # Rows saved without a status show the one that follows from their shares.
+    statuses = _missing_statuses(source_df)
+    editor_df["Status"] = editor_df["Status"].where(editor_df["Status"].ne(""), statuses)
+
     held_quantity = editor_df["Exit Qty"].where(
         editor_df["Status"].apply(_is_exited_status), editor_df["Batch Qty"]
     )
@@ -1728,6 +1736,36 @@ def _breakdown_row_key(row_id: Any) -> str:
     return str(row_id)
 
 
+def _missing_statuses(df: pd.DataFrame) -> pd.Series:
+    """Work out the status of rows saved without one; blank where it isn't certain.
+
+    A row with shares is held, unless it also has exit details. A summary without shares is
+    exited when all of its batches are.
+    """
+    owners = _batch_owner_ids(df)
+    batch_statuses: dict[str, list[bool]] = {}
+    for _, row in df.iterrows():
+        owner = owners.get(_breakdown_row_key(row.get("id")))
+        if owner:
+            batch_statuses.setdefault(owner, []).append(_is_exited_status(row.get("holding_status")))
+
+    def _status(row: pd.Series) -> str:
+        if str(_json_safe_value(row.get("holding_status")) or "").strip():
+            return ""
+        if any(
+            _json_safe_value(row.get(field)) is not None
+            for field in ("exit_date", "exit_qty", "exit_price")
+        ):
+            return ""
+        is_summary = str(row.get("row_type") or "").upper().strip() == "SUMMARY"
+        if _int_input_value(row.get("total_qty" if is_summary else "batch_qty")) > 0:
+            return HELD_STATUS
+        exits = batch_statuses.get(_breakdown_row_key(row.get("id")), [])
+        return "Exited" if is_summary and exits and all(exits) else ""
+
+    return pd.Series([_status(row) for _, row in df.iterrows()], index=df.index, dtype=object)
+
+
 def _breakdown_editor_value(value: Any, kind: str) -> Any:
     if kind == "date":
         return _normalize_trade_date(value)
@@ -1735,10 +1773,11 @@ def _breakdown_editor_value(value: Any, kind: str) -> Any:
         return _record_numeric_value(value)
     text = str(_json_safe_value(value) or "")
     if kind == "code":
-        text = text.upper()
+        text = text.upper().strip()
     if kind == "status":
         # The Supabase filters look for exactly "Exited".
-        text = "Exited" if _is_exited_status(text) else text.strip()
+        text = text.strip()
+        text = {"EXITED": "Exited", HELD_STATUS.upper(): HELD_STATUS}.get(text.upper(), text)
     return text or None
 
 
@@ -2048,6 +2087,8 @@ def save_breakdown_edits(
     for row_id, changes in plan["updates"].items():
         record = dict(changes)
         values = {**saved_records[row_id], **changes}
+        # The status shown may not be stored yet.
+        record.setdefault("holding_status", values["holding_status"])
         if amount_fields & set(changes) and not (
             _is_exited_status(values["holding_status"])
             and None in (values["exit_qty"], values["exit_price"])
@@ -2261,7 +2302,13 @@ def _toggle_breakdown_editor() -> None:
     st.session_state[BREAKDOWN_EDITOR_VISIBLE_KEY] = not st.session_state.get(
         BREAKDOWN_EDITOR_VISIBLE_KEY, False
     )
+    _reload_breakdown_editor()
+
+
+def _reload_breakdown_editor() -> None:
+    """Read the table again, as it may have been changed in Supabase."""
     st.session_state[BREAKDOWN_EDITOR_EDITS_KEY] = {}
+    st.session_state[BREAKDOWN_EDITOR_RELOAD_KEY] = True
     _set_breakdown_editor_action()
 
 
@@ -2269,25 +2316,21 @@ def _set_breakdown_editor_action(mode: str | None = None, target: str | None = N
     st.session_state[BREAKDOWN_EDITOR_ACTION_KEY] = (mode, target)
 
 
-def _save_breakdown_row(
+def _save_breakdown_changes(
     original_df: pd.DataFrame,
     plan: dict[str, Any],
     ltp_by_symbol: dict[str, float],
-    group_id: str,
+    symbol: str,
     unsaved_changes: dict[str, dict[str, Any]],
-    saved_row_id: str | None = None,
 ) -> None:
-    """Save one row and keep the unsaved edits of the stock's other rows."""
+    """Save a stock's planned changes; unsaved_changes are edits to keep in its card."""
     try:
         warning = save_breakdown_edits(original_df, plan, ltp_by_symbol)
         names = ", ".join(sorted(plan["symbols"]))
         result = ("warning", f"Saved {names}. {warning}") if warning else ("success", f"Saved {names}.")
-        unsaved_changes = {
-            row_id: values for row_id, values in unsaved_changes.items() if row_id != saved_row_id
-        }
         _set_breakdown_editor_action()
     except Exception as exc:
-        result = ("error", f"Could not save the row. Check the reloaded rows. {exc}")
+        result = ("error", f"Could not save {symbol}. Check the reloaded rows. {exc}")
     try:
         if result[0] == "error":
             _load_holdings_breakdown_state()
@@ -2295,9 +2338,46 @@ def _save_breakdown_row(
             _refresh_holdings_breakdown_state_for_symbols(sorted(plan["symbols"]))
     except Exception as exc:
         result = ("warning", f"{result[1]} The breakdown could not be reloaded: {exc}")
-    st.session_state.setdefault(BREAKDOWN_EDITOR_EDITS_KEY, {})[group_id] = unsaved_changes
-    st.session_state[BREAKDOWN_EDITOR_MESSAGE_KEY] = (group_id, *result)
+    st.session_state.setdefault(BREAKDOWN_EDITOR_EDITS_KEY, {})[symbol] = unsaved_changes
+    st.session_state[BREAKDOWN_EDITOR_MESSAGE_KEY] = (symbol, *result)
     st.rerun()
+
+
+def plan_symbol_save(
+    original_df: pd.DataFrame,
+    changes: dict[str, dict[str, Any]],
+    symbol: str,
+    symbol_df: pd.DataFrame,
+    today_order_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Plan one save for all of a stock's edited rows.
+
+    It also stores statuses that were only worked out for display, and corrects summaries that
+    don't match their batches. symbol_df has the stock's rows as saved.
+    """
+    if not any({"Symbol", "ISIN"} & set(values) for values in changes.values()):
+        # Other stocks only matter when a row moves to another symbol or ISIN.
+        isins = set(original_df.loc[original_df["Symbol"].eq(symbol), "ISIN"]) - {""}
+        original_df = original_df[
+            original_df["Symbol"].eq(symbol) | original_df["ISIN"].isin(isins)
+        ].reset_index(drop=True)
+    edited_df = original_df
+    row_types = original_df.set_index(BREAKDOWN_EDITOR_ID_COLUMN)["Row Type"]
+    # Renaming a summary renames its batches, so a batch's own edits go last.
+    for row_id in sorted(changes, key=lambda row_id: row_types[row_id] != "SUMMARY"):
+        edited_df = apply_breakdown_row_edit(edited_df, row_id, changes[row_id])
+    plan = plan_breakdown_edits(original_df, edited_df, today_order_ids)
+    if symbol_df.empty:
+        return plan
+    row_ids = symbol_df["id"].map(_breakdown_row_key)
+    for row_id, status in zip(row_ids, _missing_statuses(symbol_df)):
+        if status and row_id not in plan["updates"]:
+            plan["updates"][row_id] = {}  # Saving any row stores the status it shows.
+            plan["symbols"].add(symbol)
+    if not _summary_matches_batches(symbol_df):
+        plan["recalculate"].add(symbol)
+        plan["symbols"].add(symbol)
+    return plan
 
 
 def _breakdown_grid(
@@ -2350,59 +2430,59 @@ def _breakdown_icon_button(icon: str, label: str, key: str, **options: Any) -> b
     return st.button("", icon=f":material/{icon}:", help=label, key=key, width="content", **options)
 
 
-def _render_breakdown_stock(
+def _render_breakdown_symbol(
     original_df: pd.DataFrame,
     symbol: str,
-    summary_df: pd.DataFrame,
-    batches_df: pd.DataFrame,
+    groups: list[tuple[pd.DataFrame, pd.DataFrame]],
+    symbol_df: pd.DataFrame,
+    blanks_df: pd.DataFrame,
     today_order_ids: set[str],
     ltp_by_symbol: dict[str, float],
 ) -> None:
-    """Show one stock's summary and batches with save and delete icons beside every row."""
-    group_id = pd.concat([summary_df, batches_df]).iloc[0][BREAKDOWN_EDITOR_ID_COLUMN]
-    kept_changes = st.session_state.get(BREAKDOWN_EDITOR_EDITS_KEY, {}).get(group_id, {})
+    """Show all of a stock's summaries and batches with one save for every edit."""
+    kept_changes = st.session_state.get(BREAKDOWN_EDITOR_EDITS_KEY, {}).get(symbol, {})
     mode, target = st.session_state.get(BREAKDOWN_EDITOR_ACTION_KEY, (None, None))
-    grids = [("summary", summary_df), ("batches", batches_df)]
+    suggested = {
+        _breakdown_row_key(row["_row_id"]): {"Trade Type": row["Trade Type"]}
+        for _, row in blanks_df.iterrows()
+        if row["Trade Type"]
+    }
     changes: dict[str, dict[str, Any]] = {}
-    actions = []
-    for name, rows_df in grids:
-        if rows_df.empty:
-            st.info(f"No {name} row found." if name == "summary" else "No batch rows found.")
-            continue
-        is_summary = name == "summary"
-        grid_col, action_col = st.columns(BREAKDOWN_EDITOR_LAYOUT)
-        with grid_col:
-            edited_df = _breakdown_grid(
-                restore_breakdown_row_edits(rows_df, kept_changes),
-                key=f"{group_id}_{name}",
-                is_summary=is_summary,
-                # These are calculated from the batches when there are any.
-                locked=("Total Qty", "Buy Avg", "Trade Type") if is_summary and len(batches_df) else (),
-            )
-        changes.update(collect_breakdown_row_edits(rows_df, edited_df))
-        actions.append((action_col, rows_df, st.container()))
-
-    for action_col, rows_df, message_area in actions:
-        with action_col:
-            st.html('<div style="height:28px"></div>')
-            for _, row in rows_df.iterrows():
-                row_id = row[BREAKDOWN_EDITOR_ID_COLUMN]
-                plan = (
-                    plan_breakdown_edits(
-                        original_df,
-                        apply_breakdown_row_edit(original_df, row_id, changes[row_id]),
-                        today_order_ids,
-                    )
-                    if row_id in changes
-                    else None
+    shown_suggestion = False
+    for summary_df, batches_df in groups:
+        group_df = pd.concat([summary_df, batches_df])
+        group_id = group_df.iloc[0][BREAKDOWN_EDITOR_ID_COLUMN]
+        is_exited = all(_is_exited_status(status) for status in group_df["Status"])
+        if len(groups) > 1:
+            trade_type = _trade_type(summary_df.iloc[0]["Trade Type"]) if len(summary_df) else ""
+            st.markdown(f"**{trade_type or 'No trade type'}{' — Exited' if is_exited else ''}**")
+        for name, rows_df in (("summary", summary_df), ("batches", batches_df)):
+            if rows_df.empty:
+                st.info(f"No {name} row found." if name == "summary" else "No batch rows found.")
+                continue
+            is_calculated = name == "summary" and len(batches_df) > 0
+            prefilled = {
+                row_id: {
+                    # A held summary takes its trade type from its batches.
+                    **({} if is_calculated and not is_exited else suggested.get(row_id, {})),
+                    **kept_changes.get(row_id, {}),
+                }
+                for row_id in rows_df[BREAKDOWN_EDITOR_ID_COLUMN]
+            }
+            grid_col, action_col = st.columns(BREAKDOWN_EDITOR_LAYOUT)
+            with grid_col:
+                edited_df = _breakdown_grid(
+                    restore_breakdown_row_edits(rows_df, prefilled),
+                    key=f"{group_id}_{name}",
+                    is_summary=name == "summary",
+                    # These are calculated from the batches when there are any.
+                    locked=("Total Qty", "Buy Avg", "Trade Type") if is_calculated else (),
                 )
-                with st.container(horizontal=True, gap="small"):
-                    save_clicked = _breakdown_icon_button(
-                        "save",
-                        "Save row",
-                        f"breakdown_row_save_{row_id}",
-                        disabled=plan is None or bool(plan["errors"]),
-                    )
+            shown_suggestion |= any("Trade Type" in values for values in prefilled.values())
+            changes.update(collect_breakdown_row_edits(rows_df, edited_df))
+            with action_col:
+                st.html('<div style="height:28px"></div>')
+                for row_id in rows_df[BREAKDOWN_EDITOR_ID_COLUMN]:
                     _breakdown_icon_button(
                         "delete",
                         "Delete row",
@@ -2410,26 +2490,8 @@ def _render_breakdown_stock(
                         on_click=_set_breakdown_editor_action,
                         args=("delete", row_id),
                     )
-                if plan and plan["errors"]:
-                    for error in plan["errors"]:
-                        message_area.error(error)
-                if save_clicked:
-                    _save_breakdown_row(
-                        original_df, plan, ltp_by_symbol, group_id, changes, row_id
-                    )
-                if mode == "delete" and target == row_id:
-                    with message_area:
-                        _render_breakdown_row_delete(
-                            original_df, row, today_order_ids, ltp_by_symbol, group_id, changes
-                        )
-
-    if mode == "add" and target == group_id:
-        _render_new_breakdown_batch(
-            original_df, symbol, group_id, today_order_ids, ltp_by_symbol, changes
-        )
-    elif mode == "exit" and target == group_id:
-        _render_exit_breakdown_shares(symbol, group_id, batches_df, ltp_by_symbol, changes)
-    else:
+        if target == group_id and mode in {"add", "exit"}:
+            continue  # Its form is shown below, once every edit is known.
         with st.container(horizontal=True, gap="small"):
             st.button(
                 "Add batch",
@@ -2438,7 +2500,9 @@ def _render_breakdown_stock(
                 on_click=_set_breakdown_editor_action,
                 args=("add", group_id),
             )
-            if not all(_is_exited_status(status) for status in batches_df["Status"]):
+            if len(batches_df) and not all(
+                _is_exited_status(status) for status in batches_df["Status"]
+            ):
                 st.button(
                     "Exit shares",
                     icon=":material/logout:",
@@ -2446,6 +2510,42 @@ def _render_breakdown_stock(
                     on_click=_set_breakdown_editor_action,
                     args=("exit", group_id),
                 )
+
+    for summary_df, batches_df in groups:
+        group_df = pd.concat([summary_df, batches_df])
+        group_id = group_df.iloc[0][BREAKDOWN_EDITOR_ID_COLUMN]
+        if mode == "add" and target == group_id:
+            _render_new_breakdown_batch(
+                original_df, symbol, group_id, today_order_ids, ltp_by_symbol, changes
+            )
+        elif mode == "exit" and target == group_id:
+            _render_exit_breakdown_shares(symbol, group_id, batches_df, ltp_by_symbol, changes)
+        elif mode == "delete":
+            for _, row in group_df[group_df[BREAKDOWN_EDITOR_ID_COLUMN].eq(target)].iterrows():
+                _render_breakdown_row_delete(
+                    original_df, row, today_order_ids, ltp_by_symbol, symbol, changes
+                )
+
+    for note in dict.fromkeys(blanks_df["Note"]):
+        if note and not note.startswith("Already sold"):
+            st.info(note)
+    summary_note = _summary_update_note(symbol, symbol_df)
+    if summary_note:
+        st.info(summary_note)
+    if shown_suggestion and suggested:
+        st.caption("Blank trade types show a suggested value. It is stored when you save.")
+    plan = plan_symbol_save(original_df, changes, symbol, symbol_df, today_order_ids)
+    if changes:
+        for error in plan["errors"]:
+            st.error(error)
+    if st.button(
+        f"Save {symbol}",
+        type="primary",
+        icon=":material/save:",
+        key=f"breakdown_symbol_save_{symbol}",
+        disabled=bool(plan["errors"]) or not (plan["updates"] or plan["recalculate"]),
+    ):
+        _save_breakdown_changes(original_df, plan, ltp_by_symbol, symbol, {})
 
 
 def _render_exit_breakdown_shares(
@@ -2517,8 +2617,8 @@ def _render_exit_breakdown_shares(
         _refresh_holdings_breakdown_state_for_symbols([symbol])
     except Exception as exc:
         result = ("warning", f"{result[1]} The breakdown could not be reloaded: {exc}")
-    st.session_state.setdefault(BREAKDOWN_EDITOR_EDITS_KEY, {})[group_id] = changes
-    st.session_state[BREAKDOWN_EDITOR_MESSAGE_KEY] = (group_id, *result)
+    st.session_state.setdefault(BREAKDOWN_EDITOR_EDITS_KEY, {})[symbol] = changes
+    st.session_state[BREAKDOWN_EDITOR_MESSAGE_KEY] = (symbol, *result)
     st.rerun()
 
 
@@ -2527,7 +2627,7 @@ def _render_breakdown_row_delete(
     row: pd.Series,
     today_order_ids: set[str],
     ltp_by_symbol: dict[str, float],
-    group_id: str,
+    symbol: str,
     changes: dict[str, dict[str, Any]],
 ) -> None:
     row_id = row[BREAKDOWN_EDITOR_ID_COLUMN]
@@ -2555,7 +2655,8 @@ def _render_breakdown_row_delete(
             "Cancel", key=f"breakdown_row_keep_{row_id}", on_click=_set_breakdown_editor_action
         )
     if confirmed:
-        _save_breakdown_row(original_df, plan, ltp_by_symbol, group_id, changes, row_id)
+        unsaved = {key: values for key, values in changes.items() if key != row_id}
+        _save_breakdown_changes(original_df, plan, ltp_by_symbol, symbol, unsaved)
 
 
 def _render_new_breakdown_batch(
@@ -2607,7 +2708,7 @@ def _render_new_breakdown_batch(
     for error in plan["errors"]:
         st.error(error)
     if not plan["errors"]:
-        _save_breakdown_row(original_df, plan, ltp_by_symbol, group_id, changes)
+        _save_breakdown_changes(original_df, plan, ltp_by_symbol, symbol, changes)
 
 
 @st.fragment
@@ -2615,17 +2716,35 @@ def render_breakdown_editor(
     breakdown_df: pd.DataFrame,
     orders: list[dict[str, Any]],
     ltp_by_symbol: dict[str, float],
+    holdings_df: pd.DataFrame | None = None,
 ) -> None:
-    """Review and edit every breakdown row, one card per stock.
+    """Review and edit every breakdown row, one card and one save per stock.
 
     Edits rerun only this part of the page, and stocks are paged to keep it quick.
     """
     is_visible = st.session_state.get(BREAKDOWN_EDITOR_VISIBLE_KEY, False)
-    st.button(
-        "Hide all breakdown holdings" if is_visible else "Show all breakdown holdings",
-        key="holdings_breakdown_editor_toggle",
-        on_click=_toggle_breakdown_editor,
-    )
+    with st.container(horizontal=True, gap="small"):
+        st.button(
+            "Hide all breakdown holdings" if is_visible else "Show all breakdown holdings",
+            key="holdings_breakdown_editor_toggle",
+            on_click=_toggle_breakdown_editor,
+        )
+        if is_visible:
+            st.button(
+                "Reload",
+                icon=":material/refresh:",
+                help="Read the latest rows from Supabase. Unsaved edits are lost.",
+                key="holdings_breakdown_editor_reload_button",
+                on_click=_reload_breakdown_editor,
+            )
+    if st.session_state.pop(BREAKDOWN_EDITOR_RELOAD_KEY, False) and is_visible:
+        try:
+            with st.spinner("Loading the breakdown..."):
+                _load_holdings_breakdown_state()
+        except Exception as exc:
+            st.warning(f"Could not reload the breakdown, so earlier rows are shown: {exc}")
+        else:
+            st.rerun()
     # Shown on the saved stock's card, or here when that card is gone.
     message = st.session_state.pop(BREAKDOWN_EDITOR_MESSAGE_KEY, None)
     if not is_visible:
@@ -2635,40 +2754,81 @@ def render_breakdown_editor(
         st.info("No holdings breakdown found in Supabase.")
         return
 
-    # Dim the save icons of rows without changes.
-    st.html(
-        '<style>div[class*="st-key-breakdown_row_save_"] button:disabled {opacity: 0.3;}</style>'
-    )
-    groups = group_breakdown_rows(original_df)
-    search_col, page_col, _ = st.columns([2, 1, 4])
+    symbol_keys = breakdown_df["symbol"].apply(_normalized_symbol_value)
+
+    def _saved_rows(symbols: list[str]) -> pd.DataFrame:
+        return breakdown_df[symbol_keys.isin(symbols) & breakdown_df["id"].notna()]
+
+    def _blanks(symbols: list[str]) -> pd.DataFrame:
+        blanks_df = plan_breakdown_blanks(
+            _saved_rows(symbols), holdings_df if holdings_df is not None else pd.DataFrame()
+        )
+        if holdings_df is None:
+            # Kite's MTF quantities are needed before suggesting a type.
+            blanks_df["Trade Type"] = ""
+        return blanks_df
+
+    groups_by_symbol: dict[str, list[tuple[pd.DataFrame, pd.DataFrame]]] = {}
+    for symbol, summary_df, batches_df in group_breakdown_rows(original_df):
+        groups_by_symbol.setdefault(symbol, []).append((summary_df, batches_df))
+    search_col, page_col, filter_col = st.columns([2, 1, 4], vertical_alignment="bottom")
     search = search_col.text_input("Find symbol", key="holdings_breakdown_editor_search")
-    groups = [group for group in groups if search.strip().upper() in group[0]]
-    page_count = max(math.ceil(len(groups) / BREAKDOWN_EDITOR_PAGE_SIZE), 1)
+    symbols = [symbol for symbol in groups_by_symbol if search.strip().upper() in symbol]
+    if filter_col.toggle(
+        "Only stocks needing attention",
+        key="holdings_breakdown_editor_attention",
+        help="Blank trade type or status, or a summary that doesn't match its batches.",
+    ):
+        blank_symbols = set(_blanks(symbols)["Symbol"])
+        symbols = [
+            symbol
+            for symbol in symbols
+            if symbol in blank_symbols or _summary_update_note(symbol, _saved_rows([symbol]))
+        ]
+        filter_col.caption(f"{len(symbols)} stock(s) need attention.")
+    page_count = max(math.ceil(len(symbols) / BREAKDOWN_EDITOR_PAGE_SIZE), 1)
     page_key = "holdings_breakdown_editor_page"
     if st.session_state.get(page_key, 1) > page_count:
         st.session_state[page_key] = page_count
     page = page_col.number_input(f"Page (of {page_count})", 1, page_count, key=page_key)
     st.caption(
-        "Double-click a cell to edit it, then press the save icon beside that row. "
+        "Double-click a cell to edit it, then press the stock's Save button. "
         "Save your changes before you move to another page."
     )
+    if holdings_df is None:
+        st.caption("Click Fetch Holdings to get suggested values for blank trade types.")
     start = (page - 1) * BREAKDOWN_EDITOR_PAGE_SIZE
-    shown_groups = groups[start : start + BREAKDOWN_EDITOR_PAGE_SIZE]
-    if not shown_groups:
+    shown_symbols = symbols[start : start + BREAKDOWN_EDITOR_PAGE_SIZE]
+    if not shown_symbols:
         st.info("No matching stock found.")
     message_area = st.container()
     today_order_ids = {event["order_id"] for event in _today_holdings_order_events(orders)}
-    for symbol, summary_df, batches_df in shown_groups:
-        rows_df = pd.concat([summary_df, batches_df])
-        is_exited = all(_is_exited_status(status) for status in rows_df["Status"])
-        trade_type = _trade_type(summary_df.iloc[0]["Trade Type"]) if len(summary_df) else ""
-        title = " — ".join(filter(None, (symbol, trade_type, "Exited" if is_exited else "")))
+    blanks_df = _blanks(shown_symbols)
+    for symbol in shown_symbols:
+        groups = groups_by_symbol[symbol]
+        types = dict.fromkeys(
+            _trade_type(value) for summary_df, _ in groups for value in summary_df["Trade Type"]
+        )
+        is_exited = all(
+            _is_exited_status(status)
+            for group in groups
+            for status in pd.concat(group)["Status"]
+        )
+        title = " — ".join(
+            filter(None, (symbol, ", ".join(filter(None, types)), "Exited" if is_exited else ""))
+        )
         with st.expander(title, expanded=True):
-            if message and message[0] == rows_df.iloc[0][BREAKDOWN_EDITOR_ID_COLUMN]:
+            if message and message[0] == symbol:
                 getattr(st, message[1])(message[2])
                 message = None
-            _render_breakdown_stock(
-                original_df, symbol, summary_df, batches_df, today_order_ids, ltp_by_symbol
+            _render_breakdown_symbol(
+                original_df,
+                symbol,
+                groups,
+                _saved_rows([symbol]),
+                blanks_df[blanks_df["Symbol"].eq(symbol)],
+                today_order_ids,
+                ltp_by_symbol,
             )
     if message:
         getattr(message_area, message[1])(message[2])
@@ -4249,11 +4409,12 @@ def plan_breakdown_blanks(breakdown_df: pd.DataFrame, holdings_df: pd.DataFrame)
             review = "The summary says MTF, but Kite shows no MTF shares. Set the type in the grid."
 
         owners = _batch_owner_ids(symbol_df)
+        statuses = dict(zip(symbol_df["id"].map(_breakdown_row_key), _missing_statuses(symbol_df)))
         batch_types: dict[str, set[str]] = {}
         for (kind, exited), kind_rows in sorted(rows.items()):  # Batches come before summaries.
             for row in kind_rows:
                 is_blank_type = not _trade_type(row.get("trade_type"))
-                is_blank_status = not exited and _json_safe_value(row.get("holding_status")) is None
+                is_blank_status = not str(_json_safe_value(row.get("holding_status")) or "").strip()
                 trade_type, status, note = "", "", ""
                 quantity = _int_input_value(
                     row.get("exit_qty" if exited else "batch_qty") if kind == "BATCH" else row.get("total_qty")
@@ -4275,10 +4436,14 @@ def plan_breakdown_blanks(breakdown_df: pd.DataFrame, holdings_df: pd.DataFrame)
                     else:
                         trade_type = DEFAULT_TRADE_TYPE
                 if is_blank_status:
-                    if quantity > 0:
-                        status = HELD_STATUS
-                    else:
-                        note = f"{note} No shares held, so check whether it is Exited.".strip()
+                    status = statuses.get(_breakdown_row_key(row.get("id")), "")
+                    if not status:
+                        problem = (
+                            "It has exit details but no status. Set Exited, or clear the exit details."
+                            if quantity > 0
+                            else "No shares held, so check whether it is Exited."
+                        )
+                        note = f"{note} {problem}".strip()
                 if kind == "BATCH" and not exited:
                     batch_types.setdefault(
                         owners.get(_breakdown_row_key(row.get("id")), ""), set()
@@ -4299,130 +4464,24 @@ def plan_breakdown_blanks(breakdown_df: pd.DataFrame, holdings_df: pd.DataFrame)
     return pd.DataFrame(filled, columns=columns)
 
 
-def fill_breakdown_blanks(shown_df: pd.DataFrame, holdings_df: pd.DataFrame) -> int:
-    """Fill the listed blanks that are still blank, in a few grouped requests."""
-    fresh_df = plan_breakdown_blanks(load_holdings_breakdown_from_supabase(), holdings_df)
-    keys = ["_row_id", "Trade Type", "Status"]
-    changes = shown_df[keys].merge(fresh_df[keys], on=keys)
-    changes = changes[changes["Trade Type"].ne("") | changes["Status"].ne("")]
-    for (trade_type, status), rows in changes.groupby(["Trade Type", "Status"]):
-        record = {}
-        if trade_type:
-            record["trade_type"] = trade_type
-        if status:
-            record["holding_status"] = status
-        row_ids = rows["_row_id"].tolist()
-        for start in range(0, len(row_ids), 100):
-            update_holdings_breakdown_rows(row_ids[start : start + 100], record)
-    return len(changes)
-
-
-def plan_summary_splits(breakdown_df: pd.DataFrame) -> pd.DataFrame:
-    """List the stocks that hold several trade types without a summary for each."""
-    columns = ["Symbol", "Summaries now", "Summaries after"]
-    if breakdown_df.empty or not {"symbol", "row_type", "trade_type"}.issubset(breakdown_df.columns):
-        return pd.DataFrame(columns=columns)
+def _summary_update_note(symbol: str, symbol_df: pd.DataFrame) -> str:
+    """Describe how a stock's summaries will change to match its batches; blank if they do."""
+    if symbol_df.empty or _summary_matches_batches(symbol_df):
+        return ""
 
     def _describe(records: list[Any]) -> str:
         return ", ".join(
-            f"{_trade_type(record.get('trade_type')) or 'No type'}: "
+            f"{_trade_type(record.get('trade_type')) or 'no type'} "
             f"{_int_input_value(record.get('total_qty'))} @ {_float_input_value(record.get('buy_avg')):.2f}"
             for record in records
         )
 
-    splits = []
-    for symbol, symbol_df in breakdown_df.groupby(
-        breakdown_df["symbol"].apply(_normalized_symbol_value), sort=True
-    ):
-        types = {_summary_type(value) for value in symbol_df["trade_type"]}
-        has_combined = symbol_df["trade_type"].apply(_trade_type).str.contains(" + ", regex=False).any()
-        if len(types - {""}) < 2 and not has_combined:
-            continue
-        rows = _split_symbol_rows(symbol_df)
-        held = [row for row in rows["BATCH", False] if _active_batch_exit_qty(row) > 0]
-        if not held or not all(_trade_type(row.get("trade_type")) for row in held):
-            continue  # Fill the blank trade types first.
-        plan = plan_breakdown_summaries(symbol, symbol_df, symbol_df, {})
-        if not (plan["inserts"] or has_combined):
-            continue
-        after = [
-            record for record in [*plan["updates"].values(), *plan["inserts"]] if record["total_qty"]
-        ]
-        splits.append(
-            {
-                "Symbol": symbol,
-                "Summaries now": _describe(rows["SUMMARY", False]),
-                "Summaries after": _describe(after),
-            }
-        )
-    return pd.DataFrame(splits, columns=columns)
-
-
-def _render_summary_splits(breakdown_df: pd.DataFrame, ltp_by_symbol: dict[str, float]) -> None:
-    splits_df = plan_summary_splits(breakdown_df)
-    if splits_df.empty:
-        return
-    with st.expander(f"Stocks needing a summary per trade type ({len(splits_df)})", expanded=False):
-        st.caption(
-            "The new quantities come from the batches. If a total looks wrong, correct the batches first."
-        )
-        st.dataframe(splits_df, width="stretch", hide_index=True)
-        if not st.button("Create separate summaries", key="holdings_breakdown_split_summaries"):
-            return
-        symbols = set(splits_df["Symbol"])
-        try:
-            write_breakdown_rows(ltp_by_symbol, recalculate=symbols)
-            result = ("success", f"Updated the summaries of {', '.join(sorted(symbols))}.")
-        except Exception as exc:
-            result = ("error", f"Could not update every summary: {exc}")
-        try:
-            _refresh_holdings_breakdown_state_for_symbols(sorted(symbols))
-        except Exception as exc:
-            result = ("warning", f"{result[1]} The breakdown could not be reloaded: {exc}")
-        st.session_state["holdings_breakdown_blanks_message"] = result
-        st.rerun()
-
-
-@st.fragment
-def render_breakdown_blanks(breakdown_df: pd.DataFrame, holdings_df: pd.DataFrame | None) -> None:
-    """Review and fill blank trade types and statuses once; hidden when none are left."""
-    message = st.session_state.pop("holdings_breakdown_blanks_message", None)
-    if message:
-        getattr(st, message[0])(message[1])
-    _render_summary_splits(breakdown_df, st.session_state.get("ltp_by_symbol", {}))
-    blanks_df = plan_breakdown_blanks(
-        breakdown_df, holdings_df if holdings_df is not None else pd.DataFrame()
+    plan = plan_breakdown_summaries(symbol, symbol_df, symbol_df, {})
+    now = _describe(_split_symbol_rows(symbol_df)["SUMMARY", False]) or "none"
+    after = _describe(
+        [record for record in [*plan["updates"].values(), *plan["inserts"]] if record["total_qty"]]
     )
-    if blanks_df.empty:
-        return
-    with st.expander(f"Blank trade types and statuses ({len(blanks_df)} rows)", expanded=False):
-        if holdings_df is None:
-            st.info("Click Fetch Holdings first, so blank trade types can be checked against Kite's MTF shares.")
-            return
-        st.caption(
-            "Only blank cells are filled. Rows with a note and no Trade Type need your decision; "
-            "edit them with Show all breakdown holdings."
-        )
-        st.dataframe(
-            blanks_df.drop(columns="_row_id"),
-            width="stretch",
-            height=_dataframe_height(len(blanks_df), max_rows=12),
-            hide_index=True,
-        )
-        fill_count = int((blanks_df["Trade Type"].ne("") | blanks_df["Status"].ne("")).sum())
-        if st.button(
-            f"Fill {fill_count} rows", key="holdings_breakdown_fill_blanks", disabled=not fill_count
-        ):
-            try:
-                result = ("success", f"Filled {fill_breakdown_blanks(blanks_df, holdings_df)} rows.")
-            except Exception as exc:
-                result = ("error", f"Could not fill every row: {exc}")
-            try:
-                _load_holdings_breakdown_state()
-            except Exception as exc:
-                result = ("warning", f"{result[1]} The breakdown could not be reloaded: {exc}")
-            st.session_state["holdings_breakdown_blanks_message"] = result
-            st.rerun()
+    return f"The summary doesn't match the batches. Now: {now}. After saving: {after or 'Exited'}."
 
 
 def insert_holdings_breakdown_row(record: dict[str, Any]) -> None:
@@ -4445,18 +4504,9 @@ def insert_holdings_breakdown_row(record: dict[str, Any]) -> None:
 
 
 def update_holdings_breakdown_row(row_id: Any, record: dict[str, Any]) -> None:
-    update_holdings_breakdown_rows([row_id], record)
-
-
-def update_holdings_breakdown_rows(row_ids: list[Any], record: dict[str, Any]) -> None:
-    """Write the same values to one or more rows."""
-    if not row_ids:
-        return
     supabase_url, supabase_key, table_name = _get_supabase_holdings_config()
     encoded_table_name = quote(table_name, safe="")
-    encoded_ids = [quote(_breakdown_row_key(row_id), safe="") for row_id in row_ids]
-    id_filter = f"eq.{encoded_ids[0]}" if len(encoded_ids) == 1 else f"in.({','.join(encoded_ids)})"
-    endpoint = f"{supabase_url}/rest/v1/{encoded_table_name}?id={id_filter}"
+    endpoint = f"{supabase_url}/rest/v1/{encoded_table_name}?id=eq.{quote(_breakdown_row_key(row_id), safe='')}"
     safe_record = _supabase_write_record(record)
     payload = json.dumps(safe_record, allow_nan=False).encode("utf-8")
     request = Request(endpoint, data=payload, headers=_supabase_headers(supabase_key, write=True), method="PATCH")
@@ -4623,7 +4673,8 @@ def load_exited_holdings_breakdown_from_supabase() -> pd.DataFrame:
     encoded_table_name = quote(table_name, safe="")
     endpoint = (
         f"{supabase_url}/rest/v1/{encoded_table_name}"
-        f"?select=*&holding_status=eq.{quote('Exited', safe='')}&order=id.asc"
+        # Also finds a status typed in other capitals or with a stray line break.
+        f"?select=*&holding_status=ilike.*exited*&order=id.asc"
     )
     headers = _supabase_headers(supabase_key)
 
@@ -4639,7 +4690,9 @@ def load_exited_holdings_breakdown_from_supabase() -> pd.DataFrame:
     except URLError as exc:
         raise RuntimeError(f"Supabase exited holdings lookup failed: {exc.reason}") from exc
 
-    return _prepare_holdings_breakdown_df(records)
+    return _prepare_holdings_breakdown_df(
+        [record for record in records if _is_exited_status(record.get("holding_status"))]
+    )
 
 
 def load_holdings_breakdown_for_symbols(symbols: list[str]) -> pd.DataFrame:

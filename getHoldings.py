@@ -71,7 +71,6 @@ from getHldgBrk import (
     enrich_holdings_breakdown_with_ltp,
     load_exited_holdings_breakdown_from_supabase,
     order_breakdown_status,
-    render_breakdown_blanks,
     render_breakdown_editor,
     upsert_holdings_breakdown_in_supabase,
     update_holdings_breakdown_from_orders,
@@ -2412,8 +2411,8 @@ if selected_main_tab == "Holdings":
             _holdings_breakdown_state_df(),
             st.session_state.get(TODAY_ORDERS_STATE_KEY, []),
             st.session_state.get("ltp_by_symbol", {}),
+            kite_holdings_df,
         )
-        render_breakdown_blanks(_holdings_breakdown_state_df(), kite_holdings_df)
         if kite_holdings_df is None:
             st.info("Fetch holdings to display holdings breakdown.")
         else:
