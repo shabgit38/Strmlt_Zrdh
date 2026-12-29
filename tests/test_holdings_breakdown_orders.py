@@ -1096,6 +1096,24 @@ class BreakdownEditorTests(unittest.TestCase):
         blanks_df = getHldgBrk.plan_breakdown_blanks(self.table.load(), pd.DataFrame()).set_index("_row_id")
         self.assertEqual((blanks_df.loc[2, "Status"], blanks_df.loc[2, "Note"]), ("Hldg", ""))
 
+    def test_exit_details_are_checked_for_full_and_partial_exits(self):
+        valid = {"Exit_Date": pd.Timestamp("2026-03-01"), "Exit_Price": 150.0}
+        full, partial = {"Status": "Exited", "Exit_Qty": 10, **valid}, {"Exit_Qty": 4, **valid}
+        for values in (full, partial, {**full, "Exit_Price": 0.0}):  # Options can expire worthless.
+            self.assertEqual(self.errors(self.edit(2, **values)), "")
+        for values in (full, partial):
+            for change, message in (
+                ({"Exit_Date": pd.Timestamp("2025-12-31")}, "before the buy date"),
+                ({"Exit_Date": pd.Timestamp("2999-01-01")}, "in the future"),
+                ({"Exit_Date": None}, "needs an Exit Date"),
+                ({"Exit_Price": None}, "needs an Exit Date"),
+                ({"Exit_Price": -5.0}, "can't be negative"),
+                ({"Exit_Qty": -3}, "whole Exit Qty"),
+                ({"Exit_Qty": 1.5}, "whole Exit Qty"),
+            ):
+                with self.subTest(status=values.get("Status"), change=change):
+                    self.assertIn(message, self.errors(self.edit(2, **{**values, **change})))
+
     def test_status_and_trade_type_are_shown_as_stored(self):
         self.use(
             summary_row(10), batch_row(10, 100.0, trade_type="mtf", holding_status="HLDG"),
@@ -1170,7 +1188,7 @@ class BreakdownEditorTests(unittest.TestCase):
     def test_exited_status_keeps_its_meaning(self):
         self.assertIn("Exited needs an Exit Date", self.errors(self.edit(2, Status="exited")))
         self.assertIn("while it has held batches", self.errors(self.edit(1, Status="EXITED")))
-        self.assertIn("enter an Exit Qty", self.errors(self.edit(2, Status="Hold", Exit_Price=5.0)))
+        self.assertIn("partial exit needs", self.errors(self.edit(2, Status="Hold", Exit_Price=5.0)))
         self.save(
             self.edit(2, Status="EXITED", Exit_Date=pd.Timestamp("2026-03-01"), Exit_Qty=10, Exit_Price=150.0)
         )
