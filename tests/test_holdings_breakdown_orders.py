@@ -780,10 +780,20 @@ class BreakdownEditorTests(unittest.TestCase):
         self.save(self.without(1, 2, 3))
         self.assertEqual([row["symbol"] for row in self.table.rows], ["SOLO"])
 
-    def test_renaming_a_whole_stock_keeps_its_totals(self):
-        edited = self.original.copy()
-        edited.loc[edited["Symbol"].eq("ABC"), "Symbol"] = "NEW"
-        self.save(edited)
+    def test_deleting_a_summary_deletes_its_batches(self):
+        self.save(getHldgBrk.delete_breakdown_row(self.original, "1"))
+        self.assertEqual([row["symbol"] for row in self.table.rows], ["SOLO"])
+
+    def test_deleting_one_batch_keeps_the_rest(self):
+        self.save(getHldgBrk.delete_breakdown_row(self.original, "2"))
+        self.assertEqual(self.table.summary("ABC")["total_qty"], 5)
+
+    def test_new_trade_type_is_saved(self):
+        self.save(self.edit(2, Trade_Type="Swing"))
+        self.assertEqual(self.row(2)["trade_type"], "SWING")
+
+    def test_renaming_a_summary_renames_its_batches(self):
+        self.save(getHldgBrk.apply_breakdown_row_edit(self.original, "1", {"Symbol": "NEW"}))
         self.assertEqual(self.table.summary("NEW")["total_qty"], 15)
         self.assertEqual(len(self.table.rows), 4)
 

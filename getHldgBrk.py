@@ -3,6 +3,7 @@ import json
 import math
 import calendar
 from datetime import date, datetime
+from html import escape
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -78,7 +79,7 @@ BREAKDOWN_EDITOR_FIELDS = {
     "Sector": ("sector", "text"),
     "ISIN": ("isin", "code"),
     "Date": ("trade_date", "date"),
-    "Trade Type": ("trade_type", "choice"),
+    "Trade Type": ("trade_type", "code"),
     "Total Qty": ("total_qty", "integer"),
     "Buy Avg": ("buy_avg", "number"),
     "Batch Qty": ("batch_qty", "integer"),
@@ -90,6 +91,17 @@ BREAKDOWN_EDITOR_FIELDS = {
     "Source Order IDs": (ORDER_SOURCE_COLUMN, "text"),
 }
 BREAKDOWN_EDITOR_CALCULATED_COLUMNS = ["Invested", "LTP", "Present", "P&L", "P&L %", "Age"]
+BREAKDOWN_EDITOR_VIEW_COLUMNS = [
+    "Row Type",
+    *BREAKDOWN_EDITOR_FIELDS,
+    *BREAKDOWN_EDITOR_CALCULATED_COLUMNS,
+]
+BREAKDOWN_EDITOR_COLUMN_WEIGHTS = {
+    "Row Type": 1.1, "Symbol": 1.4, "Sector": 1.3, "ISIN": 1.5, "Date": 1.2,
+    "Exit Date": 1.2, "Source Order IDs": 1.2, "Invested": 1.2, "Present": 1.2, "Age": 1.4,
+}
+BREAKDOWN_EDITOR_ACTION_KEY = "holdings_breakdown_editor_action"
+BREAKDOWN_EDITOR_PAGE_SIZE = 20
 # Only delivery and margin-funded equity orders become holdings.
 HOLDING_ORDER_PRODUCTS = {"CNC", "MTF"}
 HOLDING_ORDER_EXCHANGES = {"NSE", "BSE"}
@@ -1942,7 +1954,7 @@ def plan_breakdown_edits(
         if symbol in old_batches and symbol not in batches and symbol in summaries:
             errors.append(
                 f"{symbol}: its summary has no batches left. Mark the batches Exited if you sold "
-                "them, or delete the summary too to remove the stock."
+                "them, or delete the summary row to remove the whole stock."
             )
         if symbol in old_summaries and symbol not in summaries and symbol in batches:
             errors.append(f"{symbol}: its batches still need the summary row. Change or delete them too.")
@@ -2068,10 +2080,255 @@ def save_breakdown_edits(
     return None
 
 
+def _summary_batches_mask(editor_df: pd.DataFrame, summary: pd.Series) -> pd.Series:
+    """Mark the batches that belong to a summary row, by symbol or ISIN."""
+    same_stock = editor_df["Symbol"].eq(summary["Symbol"])
+    if summary["ISIN"]:
+        same_stock = same_stock | editor_df["ISIN"].eq(summary["ISIN"])
+    return editor_df["Row Type"].eq("BATCH") & same_stock
+
+
+def apply_breakdown_row_edit(
+    original_df: pd.DataFrame, row_id: str | None, values: dict[str, Any]
+) -> pd.DataFrame:
+    """Return the table with one row changed, or added when row_id is None."""
+    if row_id is None:
+        return pd.concat([original_df, pd.DataFrame([values])], ignore_index=True)
+    edited_df = original_df.copy()
+    is_row = edited_df[BREAKDOWN_EDITOR_ID_COLUMN].eq(row_id)
+    row = edited_df[is_row].iloc[0]
+    if row["Row Type"] == "SUMMARY" and "Symbol" in values:
+        # A renamed summary takes its batches with it.
+        is_batch = edited_df["Row Type"].eq("BATCH") & edited_df["Symbol"].eq(row["Symbol"])
+        edited_df.loc[is_batch, "Symbol"] = values["Symbol"]
+    for column, value in values.items():
+        if BREAKDOWN_EDITOR_FIELDS[column][1] == "date":
+            value = pd.to_datetime(value)
+        edited_df.loc[is_row, column] = value
+    return edited_df
+
+
+def delete_breakdown_row(original_df: pd.DataFrame, row_id: str) -> pd.DataFrame:
+    """Return the table without a row; deleting a summary also deletes its batches."""
+    is_deleted = original_df[BREAKDOWN_EDITOR_ID_COLUMN].eq(row_id)
+    row = original_df[is_deleted].iloc[0]
+    if row["Row Type"] == "SUMMARY":
+        is_deleted = is_deleted | _summary_batches_mask(original_df, row)
+    return original_df[~is_deleted]
+
+
+def _set_breakdown_editor_action(mode: str | None = None, row_id: str | None = None) -> None:
+    st.session_state[BREAKDOWN_EDITOR_ACTION_KEY] = (mode, row_id)
+
+
+def _breakdown_editor_cells_html(cells: list[tuple[str, str]], *, header: bool = False) -> str:
+    """Lay out one table row; the second value of a cell is its extra style."""
+    weights = [BREAKDOWN_EDITOR_COLUMN_WEIGHTS.get(name, 1) for name in BREAKDOWN_EDITOR_VIEW_COLUMNS]
+    template = " ".join(f"minmax(0,{weight}fr)" for weight in weights)
+    body = "".join(
+        f'<div title="{escape(text, quote=True)}" style="overflow:hidden;text-overflow:ellipsis;'
+        f'white-space:nowrap;{style}">{escape(text)}</div>'
+        for text, style in cells
+    )
+    weight = "font-weight:600;" if header else ""
+    return (
+        f'<div style="display:grid;grid-template-columns:{template};gap:0.4rem;font-size:0.75rem;'
+        f'line-height:1.9rem;{weight}">{body}</div>'
+    )
+
+
+def _breakdown_editor_row_html(row: pd.Series) -> str:
+    cells = []
+    for column in BREAKDOWN_EDITOR_VIEW_COLUMNS:
+        value = row[column]
+        style = ""
+        if value is None or pd.isna(value) or value == "":
+            text = "-"
+        elif column in {"Date", "Exit Date"}:
+            text = value.date().isoformat()
+        elif column in {"Total Qty", "Batch Qty", "Exit Qty"}:
+            text = f"{value:,.0f}"
+        elif isinstance(value, float):
+            text = f"{value:,.2f}" + ("%" if column == "P&L %" else "")
+        else:
+            text = str(value)
+        if column in {"P&L", "P&L %"} and text != "-":
+            style = f"color:{_pnl_color(value)};font-weight:600;"
+        elif row["Row Type"] == "SUMMARY":
+            style = "font-weight:600;"
+        cells.append((text, style))
+    return _breakdown_editor_cells_html(cells)
+
+
+def _breakdown_field_input(
+    column: str, value: Any, *, key: str, options: list[str], disabled: bool
+) -> Any:
+    kind = BREAKDOWN_EDITOR_FIELDS[column][1]
+    is_blank = value is None or pd.isna(value)
+    if kind == "date":
+        return st.date_input(
+            column,
+            value=None if is_blank else value.date(),
+            min_value=date(1990, 1, 1),
+            key=key,
+            disabled=disabled,
+        )
+    if kind == "integer":
+        return st.number_input(
+            column, value=None if is_blank else int(value), step=1, key=key, disabled=disabled
+        )
+    if kind == "number":
+        return st.number_input(
+            column,
+            value=None if is_blank else float(value),
+            step=0.05,
+            format="%.2f",
+            key=key,
+            disabled=disabled,
+        )
+    if column in {"Status", "Trade Type"}:
+        blank_label = "Active" if column == "Status" else "None"
+        choices = ["", *(option for option in options if option)]
+        return st.selectbox(
+            column,
+            choices,
+            index=choices.index("" if is_blank else value),
+            format_func=lambda choice: choice or blank_label,
+            accept_new_options=column == "Trade Type",
+            help="Pick a type or type a new one." if column == "Trade Type" else None,
+            key=key,
+            disabled=disabled,
+        )
+    return st.text_input(column, value="" if is_blank else str(value), key=key, disabled=disabled)
+
+
+def _save_breakdown_editor_plan(
+    original_df: pd.DataFrame, plan: dict[str, Any], ltp_by_symbol: dict[str, float]
+) -> None:
+    try:
+        warning = save_breakdown_edits(original_df, plan, ltp_by_symbol)
+        names = ", ".join(sorted(plan["symbols"]))
+        result = ("warning", f"Saved {names}. {warning}") if warning else ("success", f"Saved {names}.")
+    except Exception as exc:
+        result = ("error", f"Could not save all changes. Check the reloaded rows. {exc}")
+    try:
+        _load_holdings_breakdown_state()
+    except Exception as exc:
+        result = ("warning", f"{result[1]} The breakdown could not be reloaded: {exc}")
+    _set_breakdown_editor_action()
+    st.session_state[BREAKDOWN_EDITOR_MESSAGE_KEY] = result
+    st.rerun()
+
+
+def _render_breakdown_row_form(
+    original_df: pd.DataFrame,
+    row: pd.Series | None,
+    today_order_ids: set[str],
+    ltp_by_symbol: dict[str, float],
+) -> None:
+    """Show one row as input boxes with its own Save button."""
+    row_id = row[BREAKDOWN_EDITOR_ID_COLUMN] if row is not None else None
+    is_summary = row is not None and row["Row Type"] == "SUMMARY"
+    hidden_columns = (
+        {"Batch Qty", "Batch Price", "Source Order IDs"} if is_summary else {"Total Qty", "Buy Avg"}
+    )
+    has_batches = is_summary and bool(_summary_batches_mask(original_df, row).any())
+    columns = [column for column in BREAKDOWN_EDITOR_FIELDS if column not in hidden_columns]
+    signature = (
+        hashlib.sha1(row[list(BREAKDOWN_EDITOR_FIELDS)].astype(str).str.cat(sep="|").encode("utf-8"))
+        .hexdigest()[:10]
+        if row is not None
+        else "new"
+    )
+    values: dict[str, Any] = {}
+    with st.form(f"breakdown_row_form_{row_id}_{signature}"):
+        if row is None:
+            st.markdown("**New batch**")
+        elif has_batches:
+            st.caption(
+                "Total Qty, Buy Avg and Status are calculated from the batches. "
+                "Changing Symbol also changes it on the batches."
+            )
+        for start in range(0, len(columns), 6):
+            for column, container in zip(columns[start : start + 6], st.columns(6)):
+                with container:
+                    values[column] = _breakdown_field_input(
+                        column,
+                        row[column] if row is not None else None,
+                        key=f"breakdown_row_{row_id}_{signature}_{column}",
+                        options=sorted(
+                            {
+                                *(["MTF", "BONUS"] if column == "Trade Type" else ["Exited"]),
+                                *original_df[column].dropna(),
+                            }
+                        )
+                        if column in {"Status", "Trade Type"}
+                        else [],
+                        disabled=has_batches and column in {"Total Qty", "Buy Avg", "Status"},
+                    )
+        with st.container(horizontal=True, gap="small"):
+            submitted = st.form_submit_button("Save", type="primary")
+            st.form_submit_button("Cancel", on_click=_set_breakdown_editor_action)
+    if not submitted:
+        return
+    for column, value in values.items():
+        if isinstance(value, str):
+            value = value.strip()
+            kind = BREAKDOWN_EDITOR_FIELDS[column][1]
+            values[column] = value.upper() if kind == "code" else value or None
+    plan = plan_breakdown_edits(
+        original_df, apply_breakdown_row_edit(original_df, row_id, values), today_order_ids
+    )
+    if plan["errors"]:
+        for error in plan["errors"]:
+            st.error(error)
+    elif plan["updates"] or plan["inserts"]:
+        _save_breakdown_editor_plan(original_df, plan, ltp_by_symbol)
+    else:
+        st.info("There are no changes to save.")
+
+
+def _render_breakdown_row_delete(
+    original_df: pd.DataFrame,
+    row: pd.Series,
+    today_order_ids: set[str],
+    ltp_by_symbol: dict[str, float],
+) -> None:
+    row_id = row[BREAKDOWN_EDITOR_ID_COLUMN]
+    remaining_df = delete_breakdown_row(original_df, row_id)
+    batch_count = len(original_df) - len(remaining_df) - 1
+    plan = plan_breakdown_edits(original_df, remaining_df, today_order_ids)
+    with st.container(border=True):
+        for error in plan["errors"]:
+            st.error(error)
+        if not plan["errors"]:
+            target = (
+                f"{row['Symbol']} and its {batch_count} batch row(s)"
+                if batch_count
+                else f"this {row['Symbol']} row"
+            )
+            st.warning(f"Delete {target}? This can't be undone.")
+        with st.container(horizontal=True, gap="small"):
+            confirmed = st.button(
+                "Delete",
+                type="primary",
+                key=f"breakdown_row_confirm_{row_id}",
+                disabled=bool(plan["errors"]),
+            )
+            st.button(
+                "Cancel",
+                key=f"breakdown_row_keep_{row_id}",
+                on_click=_set_breakdown_editor_action,
+            )
+    if confirmed:
+        _save_breakdown_editor_plan(original_df, plan, ltp_by_symbol)
+
+
 def _toggle_breakdown_editor() -> None:
     st.session_state[BREAKDOWN_EDITOR_VISIBLE_KEY] = not st.session_state.get(
         BREAKDOWN_EDITOR_VISIBLE_KEY, False
     )
+    _set_breakdown_editor_action()
 
 
 @st.fragment
@@ -2080,7 +2337,10 @@ def render_breakdown_editor(
     orders: list[dict[str, Any]],
     ltp_by_symbol: dict[str, float],
 ) -> None:
-    """Show every breakdown row in one editable table. Edits rerun only this part of the page."""
+    """List every breakdown row with its own edit and delete buttons.
+
+    Buttons rerun only this part of the page. Rows are paged to keep it quick.
+    """
     is_visible = st.session_state.get(BREAKDOWN_EDITOR_VISIBLE_KEY, False)
     st.button(
         "Hide all breakdown holdings" if is_visible else "Show all breakdown holdings",
@@ -2094,73 +2354,60 @@ def render_breakdown_editor(
         return
 
     original_df = build_breakdown_editor_rows(breakdown_df, ltp_by_symbol)
-    if original_df.empty:
-        st.info("No holdings breakdown found in Supabase.")
-        return
-    st.caption(
-        "Added rows are saved as batches. Total Qty, Buy Avg and Status of a stock with batches "
-        "are calculated from them, and so are the amounts on the right."
-    )
-
-    def _options(column: str, *defaults: str) -> list[str]:
-        return sorted({*defaults, *original_df[column].dropna()})
-
-    number = st.column_config.NumberColumn
-    column_config = {
-        BREAKDOWN_EDITOR_ID_COLUMN: None,
-        "Date": st.column_config.DateColumn("Date"),
-        "Exit Date": st.column_config.DateColumn("Exit Date"),
-        "Trade Type": st.column_config.SelectboxColumn(
-            "Trade Type", options=_options("Trade Type", "MTF", "BONUS")
-        ),
-        "Status": st.column_config.SelectboxColumn("Status", options=_options("Status", "Exited")),
-        **{column: number(column, format="%d", min_value=0, step=1) for column in ("Total Qty", "Batch Qty", "Exit Qty")},
-        **{column: number(column, format="%.2f", min_value=0.0) for column in ("Buy Avg", "Batch Price", "Exit Price")},
-        **{column: number(column, format="%.2f") for column in ("Invested", "LTP", "Present", "P&L")},
-        "P&L %": number("P&L %", format="%.2f%%"),
-    }
-    editable_df = original_df.drop(columns=BREAKDOWN_EDITOR_CALCULATED_COLUMNS)
-    signature = hashlib.sha1(editable_df.to_csv(index=False).encode("utf-8")).hexdigest()[:10]
-    edited_df = st.data_editor(
-        original_df,
-        width="stretch",
-        height=_dataframe_height(len(original_df), max_rows=18),
-        hide_index=True,
-        num_rows="dynamic",
-        disabled=["Row Type", *BREAKDOWN_EDITOR_CALCULATED_COLUMNS],
-        column_config=column_config,
-        key=f"holdings_breakdown_all_rows_{signature}",
-    )
-
     today_order_ids = {event["order_id"] for event in _today_holdings_order_events(orders)}
-    plan = plan_breakdown_edits(original_df, edited_df, today_order_ids)
-    for error in plan["errors"]:
-        st.error(error)
-    counts = [len(plan[key]) for key in ("inserts", "updates", "deletes")]
-    if any(counts):
-        st.caption(
-            f"To save: {counts[0]} added, {counts[1]} changed, {counts[2]} deleted. "
-            "Deleted rows can't be restored."
-        )
-    if not st.button(
-        "Save breakdown changes",
-        type="primary",
-        key="holdings_breakdown_editor_save",
-        disabled=bool(plan["errors"]) or not any(counts),
-    ):
+    mode, active_id = st.session_state.get(BREAKDOWN_EDITOR_ACTION_KEY, (None, None))
+
+    search_col, page_col, add_col = st.columns([2, 1, 5], vertical_alignment="bottom")
+    search = search_col.text_input("Find symbol", key="holdings_breakdown_editor_search")
+    shown_df = original_df[
+        original_df["Symbol"].str.contains(search.strip().upper(), regex=False)
+    ] if search.strip() else original_df
+    page_count = max(math.ceil(len(shown_df) / BREAKDOWN_EDITOR_PAGE_SIZE), 1)
+    page_key = "holdings_breakdown_editor_page"
+    if st.session_state.get(page_key, 1) > page_count:
+        st.session_state[page_key] = page_count
+    page = page_col.number_input(f"Page (of {page_count})", 1, page_count, key=page_key)
+    add_col.button(
+        "Add row",
+        key="holdings_breakdown_editor_add",
+        icon=":material/add:",
+        on_click=_set_breakdown_editor_action,
+        args=("add",),
+    )
+    if mode == "add":
+        _render_breakdown_row_form(original_df, None, today_order_ids, ltp_by_symbol)
+    if shown_df.empty:
+        st.info("No breakdown rows found.")
         return
-    try:
-        warning = save_breakdown_edits(original_df, plan, ltp_by_symbol)
-        names = ", ".join(sorted(plan["symbols"]))
-        result = ("warning", f"Saved {names}. {warning}") if warning else ("success", f"Saved {names}.")
-    except Exception as exc:
-        result = ("error", f"Could not save all changes. Check the reloaded rows. {exc}")
-    try:
-        _load_holdings_breakdown_state()
-    except Exception as exc:
-        result = ("warning", f"{result[1]} The breakdown could not be reloaded: {exc}")
-    st.session_state[BREAKDOWN_EDITOR_MESSAGE_KEY] = result
-    st.rerun()
+
+    start = (page - 1) * BREAKDOWN_EDITOR_PAGE_SIZE
+    layout = [20, 2]
+    with st.container(gap=None):
+        header_col, _ = st.columns(layout)
+        header_col.html(
+            _breakdown_editor_cells_html(
+                [(column, "") for column in BREAKDOWN_EDITOR_VIEW_COLUMNS], header=True
+            )
+        )
+        for _, row in shown_df.iloc[start : start + BREAKDOWN_EDITOR_PAGE_SIZE].iterrows():
+            row_id = row[BREAKDOWN_EDITOR_ID_COLUMN]
+            row_col, action_col = st.columns(layout, vertical_alignment="center")
+            row_col.html(_breakdown_editor_row_html(row))
+            with action_col.container(horizontal=True, gap="small"):
+                for action, icon in (("edit", ":material/edit:"), ("delete", ":material/delete:")):
+                    st.button(
+                        "",
+                        key=f"breakdown_row_{action}_{row_id}",
+                        icon=icon,
+                        help=f"{action.capitalize()} row",
+                        width="content",
+                        on_click=_set_breakdown_editor_action,
+                        args=(action, row_id),
+                    )
+            if active_id == row_id and mode == "edit":
+                _render_breakdown_row_form(original_df, row, today_order_ids, ltp_by_symbol)
+            elif active_id == row_id and mode == "delete":
+                _render_breakdown_row_delete(original_df, row, today_order_ids, ltp_by_symbol)
 
 
 def is_holdings_order(order: dict[str, Any]) -> bool:
