@@ -35,6 +35,7 @@ from kite_auth import (
     is_token_error,
     mark_historical_data_unavailable,
     mark_market_data_unavailable,
+    render_plan_notice,
 )
 from momentum_early_entry import calculate_early_entry_frame
 from momentum_score import calculate_momentum_scores_from_kite
@@ -2096,6 +2097,7 @@ if st.session_state.get("main_navigation") not in MAIN_NAV_OPTIONS:
     st.session_state["main_navigation"] = (
         "Historic Data" if check_historical_access(startup_kite) else "Holdings"
     )
+render_plan_notice()
 
 st.sidebar.markdown("**Navigation**")
 for main_nav_label in MAIN_NAV_OPTIONS:

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from html import escape
 from urllib.parse import quote
 
+import requests
 import streamlit as st
 from kiteconnect import KiteConnect
 #common utilities for authenticating with Kite and handling token errors across multiple app
@@ -28,6 +29,13 @@ KITE_USE_FREE_KEY_STATE_KEY = "kite_use_free_key"
 # Marks the free-key login redirect; Kite returns to a new Streamlit session with empty state.
 KITE_PLAN_QUERY_PARAM = "kite_plan"
 NIFTY_50_INSTRUMENT_TOKEN = 256265
+KITE_LOGIN_URL = "https://kite.zerodha.com/connect/login"
+FREE_KEY_IN_USE_MESSAGE = (
+    "Paid Kite key unavailable. Using the free key: holdings load without historic data."
+)
+PAID_HISTORICAL_DENIED_MESSAGE = (
+    "Paid historic data unavailable. Holdings load without historic data."
+)
 PAID_MARKET_DATA_MESSAGE = (
     "Live market quotes (LTP/Quote) require the paid Kite Connect plan."
 )
@@ -179,6 +187,40 @@ def check_historical_access(kite: KiteConnect) -> bool:
     return True
 
 
+@st.cache_data(ttl=10 * 60, show_spinner=False)
+def _login_page_rejects_key(api_key: str) -> bool:
+    """Ask Kite's login page about a key; valid keys redirect, rejected keys return HTTP 400."""
+    response = requests.get(
+        KITE_LOGIN_URL,
+        params={"api_key": api_key, "v": "3"},
+        allow_redirects=False,
+        timeout=3,
+    )
+    if response.status_code == 429 or response.status_code >= 500:
+        response.raise_for_status()  # Raised errors are not cached.
+    return response.status_code in {400, 403} and "api_key" in response.text
+
+
+def is_key_rejected(api_key: str) -> bool:
+    """Return True only when Kite explicitly rejects the key; an unreachable Kite is not a rejection."""
+    if not api_key:
+        return True
+    try:
+        return _login_page_rejects_key(api_key)
+    except requests.RequestException as exc:
+        # Log the type only: the exception text contains the request URL and API key.
+        logger.warning("Kite key check failed: %s", type(exc).__name__)
+        return False
+
+
+def render_plan_notice() -> None:
+    """Tell the user when paid features are unavailable in this session."""
+    if st.session_state.get(KITE_USE_FREE_KEY_STATE_KEY):
+        st.warning(FREE_KEY_IN_USE_MESSAGE)
+    elif get_configured_kite_plan() != "free" and not is_historical_data_available():
+        st.warning(PAID_HISTORICAL_DENIED_MESSAGE)
+
+
 def _free_login_url(api_key: str) -> str:
     redirect_params = quote(f"{KITE_PLAN_QUERY_PARAM}=free", safe="")
     return f"{KiteConnect(api_key=api_key).login_url()}&redirect_params={redirect_params}"
@@ -193,6 +235,15 @@ def bootstrap_kite_app(page_title: str) -> tuple[KiteConnect, str, str]:
         and get_query_param_value(KITE_PLAN_QUERY_PARAM) == "free"
     ):
         st.session_state[KITE_USE_FREE_KEY_STATE_KEY] = True
+
+    if (
+        "access_token" not in st.session_state
+        and free_key_configured
+        and not is_free_plan_active()
+        and not get_query_param_value("request_token")
+        and is_key_rejected(get_secret_value("ZERODHA_API_KEY"))
+    ):
+        switch_to_free_key()
 
     use_free_key = free_key_configured and is_free_plan_active()
     key_suffix = "_FREE" if use_free_key else ""
@@ -217,16 +268,10 @@ def bootstrap_kite_app(page_title: str) -> tuple[KiteConnect, str, str]:
             login_url = _free_login_url(api_key) if use_free_key else kite.login_url()
             #print(f"Login URL: {login_url}")
             if use_free_key:
-                st.info("Please login with the free Kite key to load holdings without historical data.")
+                render_plan_notice()
+                st.info("Please login to Zerodha with the free key to continue.")
             else:
                 st.info("Please login to Zerodha to continue.")
-            free_link_html = ""
-            if free_key_configured and not use_free_key:
-                free_login_url = _free_login_url(get_secret_value("ZERODHA_API_KEY_FREE"))
-                free_link_html = (
-                    f'<a href="{escape(free_login_url, quote=True)}" target="_self" '
-                    'style="margin-left: 1rem; font-size: 0.875rem;">Use free key</a>'
-                )
             st.markdown(
                 f"""
                 <a href="{escape(login_url, quote=True)}" target="_self" style="
@@ -240,7 +285,7 @@ def bootstrap_kite_app(page_title: str) -> tuple[KiteConnect, str, str]:
                     color: white;
                     font-weight: 600;
                     text-decoration: none;
-                ">Login to Kite</a>{free_link_html}
+                ">Login to Kite</a>
                 """,
                 unsafe_allow_html=True,
             )

@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import pandas as pd
+import requests
 from kiteconnect.exceptions import InputException, PermissionException, TokenException
 
 import holdings_market_data
@@ -33,6 +34,19 @@ class KitePlanCompatibilityTests(unittest.TestCase):
 
         self.assertEqual(session_state, {})
         query_params.clear.assert_called_once()
+
+    def test_key_is_rejected_only_on_explicit_kite_rejection(self):
+        cases = [
+            (Mock(status_code=302, text=""), False),
+            (Mock(status_code=400, text="Invalid `api_key`."), True),
+            (Mock(status_code=400, text="Something else"), False),
+            (requests.Timeout("slow"), False),
+        ]
+        for index, (outcome, expected) in enumerate(cases):
+            with self.subTest(index=index), patch.object(
+                kite_auth.requests, "get", side_effect=[outcome]
+            ):
+                self.assertEqual(kite_auth.is_key_rejected(f"test-key-{index}"), expected)
 
     def _run_historical_check(self, error, *, free_key="free"):
         secrets = {"ZERODHA_API_KEY_FREE": free_key, "ZERODHA_API_SECRET_FREE": free_key}
