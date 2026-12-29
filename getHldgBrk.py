@@ -70,8 +70,26 @@ BREAKDOWN_SUGGESTION_COLUMN = "Suggestion"
 BREAKDOWN_ORDER_QTY_COLUMN = "Order Qty"
 BREAKDOWN_ORDER_TIMESTAMP_COLUMN = "Order Timestamp"
 BREAKDOWN_BATCH_ID_COLUMN = "Batch ID"
-BATCH_EDITOR_ID_COLUMN = "_batch_id"
-BREAKDOWN_CORRECTION_MESSAGE_KEY = "holdings_breakdown_correction_message"
+BREAKDOWN_EDITOR_VISIBLE_KEY = "holdings_breakdown_editor_visible"
+BREAKDOWN_EDITOR_MESSAGE_KEY = "holdings_breakdown_editor_message"
+BREAKDOWN_EDITOR_ID_COLUMN = "_row_id"
+BREAKDOWN_EDITOR_FIELDS = {
+    "Symbol": ("symbol", "code"),
+    "Sector": ("sector", "text"),
+    "ISIN": ("isin", "code"),
+    "Date": ("trade_date", "date"),
+    "Trade Type": ("trade_type", "choice"),
+    "Total Qty": ("total_qty", "integer"),
+    "Buy Avg": ("buy_avg", "number"),
+    "Batch Qty": ("batch_qty", "integer"),
+    "Batch Price": ("batch_price", "number"),
+    "Status": ("holding_status", "choice"),
+    "Exit Date": ("exit_date", "date"),
+    "Exit Qty": ("exit_qty", "integer"),
+    "Exit Price": ("exit_price", "number"),
+    "Source Order IDs": (ORDER_SOURCE_COLUMN, "text"),
+}
+BREAKDOWN_EDITOR_CALCULATED_COLUMNS = ["Invested", "LTP", "Present", "P&L", "P&L %", "Age"]
 # Only delivery and margin-funded equity orders become holdings.
 HOLDING_ORDER_PRODUCTS = {"CNC", "MTF"}
 HOLDING_ORDER_EXCHANGES = {"NSE", "BSE"}
@@ -1701,378 +1719,448 @@ def _render_symbol_discrepancy_forms(
     return sorted(set(affected_symbols))
 
 
-def _active_symbol_batches(breakdown_df: pd.DataFrame, symbol: str) -> list[pd.Series]:
-    """Return a symbol's batches that still hold shares, oldest first."""
-    if breakdown_df.empty or "symbol" not in breakdown_df.columns:
-        return []
-    rows = breakdown_df[breakdown_df["symbol"].apply(_normalized_symbol_value).eq(symbol)]
-    return sorted(
-        (
-            row
-            for _, row in rows.iterrows()
-            if str(row.get("row_type") or "").upper().strip() == "BATCH"
-            and _row_has_id(row)
-            and _active_batch_exit_qty(row) > 0
-        ),
-        key=_batch_fifo_sort_key,
-    )
-
-
-def build_batch_editor_rows(
+def build_breakdown_editor_rows(
     breakdown_df: pd.DataFrame,
-    symbol: str,
-    suggestions: pd.DataFrame | None = None,
+    ltp_by_symbol: dict[str, float] | None = None,
 ) -> pd.DataFrame:
-    """Return the editable batches of a symbol, plus a row for shares missing from them."""
-    rows = [
-        {
-            BATCH_EDITOR_ID_COLUMN: str(_row_id(batch)),
-            "Date": _parse_trade_date(batch.get("trade_date")),
-            "Qty": _active_batch_exit_qty(batch),
-            "Price": _record_numeric_value(batch.get("batch_price")),
-            "MTF?": str(batch.get("trade_type") or "").upper().strip() == "MTF",
-            "Bonus?": _is_bonus_trade_type(batch.get("trade_type")),
-        }
-        for batch in _active_symbol_batches(breakdown_df, symbol)
+    """Return every breakdown row with its editable and calculated fields."""
+    columns = [
+        BREAKDOWN_EDITOR_ID_COLUMN,
+        "Row Type",
+        *BREAKDOWN_EDITOR_FIELDS,
+        *BREAKDOWN_EDITOR_CALCULATED_COLUMNS,
     ]
-    if not rows and not breakdown_df.empty:
-        # A holding saved without batches: start from its summary so no shares are dropped.
-        active_df = _active_breakdown_df(breakdown_df)
-        for _, summary in active_df.iterrows():
-            if (
-                str(summary.get("row_type") or "").upper().strip() == "SUMMARY"
-                and _normalized_symbol_value(summary.get("symbol")) == symbol
-            ):
-                rows.append(
-                    {
-                        BATCH_EDITOR_ID_COLUMN: None,
-                        "Date": _parse_trade_date(summary.get("trade_date")),
-                        "Qty": _int_input_value(summary.get("total_qty")),
-                        "Price": _record_numeric_value(summary.get("buy_avg")),
-                        "MTF?": str(summary.get("trade_type") or "").upper().strip() == "MTF",
-                        "Bonus?": False,
-                    }
-                )
-    if suggestions is not None:
-        for _, suggestion in suggestions.iterrows():
-            if not suggestion.get("Exit?"):
-                rows.append(
-                    {
-                        BATCH_EDITOR_ID_COLUMN: None,
-                        "Date": suggestion.get("Date"),
-                        "Qty": suggestion.get("Qty"),
-                        "Price": suggestion.get("Price"),
-                        "MTF?": bool(suggestion.get("MTF?")),
-                        "Bonus?": False,
-                    }
-                )
+    if breakdown_df.empty or not {"id", "symbol", "row_type"}.issubset(breakdown_df.columns):
+        return pd.DataFrame(columns=columns)
+
+    source_df = breakdown_df[breakdown_df["id"].notna()].reset_index(drop=True)
+    enriched_df, _ = enrich_holdings_breakdown_with_ltp(source_df, ltp_by_symbol or {})
+    blank = pd.Series(index=source_df.index, dtype=object)
+    row_type = source_df["row_type"].astype(str).str.upper().str.strip()
+    is_summary = row_type.eq("SUMMARY")
     editor_df = pd.DataFrame(
-        rows, columns=[BATCH_EDITOR_ID_COLUMN, "Date", "Qty", "Price", "MTF?", "Bonus?"]
+        {BREAKDOWN_EDITOR_ID_COLUMN: source_df["id"].apply(_breakdown_row_key), "Row Type": row_type}
     )
-    editor_df["Date"] = pd.to_datetime(editor_df["Date"])
-    return editor_df.astype(
-        {BATCH_EDITOR_ID_COLUMN: object, "Qty": float, "Price": float, "MTF?": bool, "Bonus?": bool}
+    for column, (field, kind) in BREAKDOWN_EDITOR_FIELDS.items():
+        values = source_df.get(field, blank).apply(lambda value: _breakdown_editor_value(value, kind))
+        if kind == "date":
+            editor_df[column] = pd.to_datetime(values)
+        elif kind in {"integer", "number"}:
+            editor_df[column] = pd.to_numeric(values).astype(float)
+        elif kind == "choice":
+            editor_df[column] = values.astype(object).where(values.notna(), None)
+        else:
+            editor_df[column] = values.fillna("").astype(str)
+
+    held_quantity = editor_df["Exit Qty"].where(
+        editor_df["Status"].apply(_is_exited_status), editor_df["Batch Qty"]
+    )
+    for column, summary_values, batch_values in (
+        ("Invested", enriched_df.get("invested", blank), held_quantity * editor_df["Batch Price"]),
+        ("LTP", enriched_df.get("ltp", blank), enriched_df.get("ltp", blank)),
+        ("Present", enriched_df.get("present_value", blank), enriched_df.get("present_value", blank)),
+        ("P&L", enriched_df.get("pnl", blank), enriched_df.get("batch_pnl", blank)),
+        ("P&L %", enriched_df.get("pnl_pct", blank), enriched_df.get("batch_pnl_pct", blank)),
+    ):
+        editor_df[column] = pd.to_numeric(
+            summary_values.where(is_summary, batch_values), errors="coerce"
+        ).astype(float)
+    editor_df["Age"] = source_df.get("present_age", blank).fillna("").astype(str)
+    return (
+        editor_df.assign(_is_batch=~is_summary)
+        .sort_values(["Symbol", "_is_batch", "Date"], kind="stable")
+        .drop(columns="_is_batch")
+        .reset_index(drop=True)[columns]
     )
 
 
-def plan_batch_edits(
+def _breakdown_row_key(row_id: Any) -> str:
+    """Return a row ID as text, without the ".0" pandas adds to IDs read as floats."""
+    if isinstance(row_id, float) and row_id.is_integer():
+        row_id = int(row_id)
+    return str(row_id)
+
+
+def _breakdown_editor_value(value: Any, kind: str) -> Any:
+    if kind == "date":
+        return _normalize_trade_date(value)
+    if kind in {"integer", "number"}:
+        return _record_numeric_value(value)
+    text = str(_json_safe_value(value) or "")
+    if kind == "code":
+        text = text.upper()
+    return text or None
+
+
+def _breakdown_editor_records(editor_df: pd.DataFrame) -> list[dict[str, Any]]:
+    records = []
+    for _, row in editor_df.iterrows():
+        row_id = row.get(BREAKDOWN_EDITOR_ID_COLUMN)
+        records.append(
+            {
+                "id": row_id if isinstance(row_id, str) else None,
+                "row_type": row.get("Row Type") if isinstance(row_id, str) else "BATCH",
+                **{
+                    field: _breakdown_editor_value(row.get(column), kind)
+                    for column, (field, kind) in BREAKDOWN_EDITOR_FIELDS.items()
+                },
+            }
+        )
+    return records
+
+
+def plan_breakdown_edits(
     original_df: pd.DataFrame,
     edited_df: pd.DataFrame,
-    protected_ids: set[str] | None = None,
+    today_order_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Compare the edited batches with the saved ones; return the writes needed and any errors."""
-
-    def _values(row: pd.Series) -> dict[str, Any]:
-        return {
-            "trade_date": _normalize_trade_date(row.get("Date")),
-            "batch_qty": _record_numeric_value(row.get("Qty")),
-            "batch_price": _record_numeric_value(row.get("Price")),
-            "trade_type": (
-                "MTF" if row.get("MTF?") == True  # noqa: E712
-                else "BONUS" if row.get("Bonus?") == True  # noqa: E712
-                else None
-            ),
-        }
-
-    original_by_id = {
-        row[BATCH_EDITOR_ID_COLUMN]: _values(row)
-        for _, row in original_df.iterrows()
-        if isinstance(row[BATCH_EDITOR_ID_COLUMN], str)
-    }
+    """Compare edited rows with the saved ones; return the writes needed and any errors."""
+    today_order_ids = today_order_ids or set()
+    originals = {record["id"]: record for record in _breakdown_editor_records(original_df)}
     updates: dict[str, dict[str, Any]] = {}
     inserts: list[dict[str, Any]] = []
     errors: list[str] = []
-    kept_ids: set[str] = set()
-    for row_number, (_, row) in enumerate(edited_df.iterrows(), start=1):
-        values = _values(row)
-        row_id = row.get(BATCH_EDITOR_ID_COLUMN)
-        is_saved = isinstance(row_id, str)
-        if is_saved:
-            kept_ids.add(row_id)
-        elif all(values[key] is None for key in ("trade_date", "batch_qty", "batch_price")):
-            continue
+    result: list[dict[str, Any]] = []
+    recalculate: set[str] = set()
+    fields = [field for field, _ in BREAKDOWN_EDITOR_FIELDS.values()]
+    column_by_field = {field: column for column, (field, _) in BREAKDOWN_EDITOR_FIELDS.items()}
+
+    edited_records = _breakdown_editor_records(edited_df)
+    for record in edited_records:
+        original = originals.get(record["id"])
+        if original is None and all(record[field] is None for field in fields):
+            continue  # A row added in the editor but left blank.
         changes = {
-            key: value
-            for key, value in values.items()
-            if not is_saved or value != original_by_id[row_id][key]
+            field: record[field]
+            for field in fields
+            if original is None or record[field] != original[field]
         }
+        if original and changes.get("holding_status", "") is None:
+            # Reopening a row also clears its exit details.
+            for field in ("exit_date", "exit_qty", "exit_price"):
+                record[field] = None
+                if original[field] is not None:
+                    changes[field] = None
+        result.append(record)
         if not changes:
             continue
-        quantity, price = values["batch_qty"], values["batch_price"]
-        if values["trade_date"] is None:
-            errors.append(f"Row {row_number}: enter a date.")
-        elif values["trade_date"] > date.today().isoformat():
-            errors.append(f"Row {row_number}: the date is in the future.")
-        if quantity is None or quantity <= 0 or quantity != int(quantity):
-            errors.append(f"Row {row_number}: enter a whole quantity above 0, or delete the row.")
-        if price is None or price < 0:
-            errors.append(f"Row {row_number}: enter a price.")
-        elif price == 0 and values["trade_type"] != "BONUS":
-            errors.append(f"Row {row_number}: price is zero. Tick Bonus? if these are bonus shares.")
-        if row.get("MTF?") == True and row.get("Bonus?") == True:  # noqa: E712
-            errors.append(f"Row {row_number}: tick MTF? or Bonus?, not both.")
-        if is_saved:
-            updates[row_id] = changes
+
+        symbol = record["symbol"]
+        is_batch = record["row_type"] == "BATCH"
+        label = f"{symbol or 'New row'} ({record['trade_date'] or 'no date'})"
+        if not symbol:
+            errors.append(f"{label}: enter a symbol.")
+        for field in ("trade_date", "exit_date"):
+            if field in changes and (record[field] or "") > date.today().isoformat():
+                errors.append(f"{label}: {column_by_field[field]} is in the future.")
+        if is_batch:
+            if record["trade_date"] is None and "trade_date" in changes:
+                errors.append(f"{label}: enter a Date.")
+            if {"batch_qty", "batch_price", "trade_type"} & set(changes):
+                quantity, price = record["batch_qty"], record["batch_price"]
+                if quantity is None or quantity <= 0 or quantity != int(quantity):
+                    errors.append(f"{label}: enter a whole Batch Qty above 0, or delete the row.")
+                if price is None or price < 0:
+                    errors.append(f"{label}: enter a Batch Price.")
+                elif price == 0 and not _is_bonus_trade_type(record["trade_type"]):
+                    errors.append(f"{label}: Batch Price is zero. Set Trade Type to BONUS if it is one.")
+            if {"holding_status", "batch_qty", "exit_date", "exit_qty", "exit_price"} & set(changes):
+                exit_values = [record[field] for field in ("exit_date", "exit_qty", "exit_price")]
+                if _is_exited_status(record["holding_status"]):
+                    if None in exit_values:
+                        errors.append(f"{label}: Exited needs an Exit Date, Exit Qty and Exit Price.")
+                    elif record["exit_qty"] != record["batch_qty"]:
+                        errors.append(
+                            f"{label}: Exited needs Exit Qty equal to Batch Qty. "
+                            "For a partial sell, only reduce Batch Qty."
+                        )
+                elif any(value is not None for value in exit_values):
+                    errors.append(f"{label}: set Status to Exited, or clear the exit fields.")
+            if any(changes.get(field) is not None for field in ("total_qty", "buy_avg")):
+                errors.append(f"{label}: Total Qty and Buy Avg belong to summary rows.")
+        elif any(changes.get(field) is not None for field in ("batch_qty", "batch_price")):
+            errors.append(f"{label}: Batch Qty and Batch Price belong to batch rows.")
+        elif {"total_qty", "buy_avg"} & set(changes):
+            quantity, average = record["total_qty"], record["buy_avg"]
+            if quantity is None or quantity < 0 or quantity != int(quantity):
+                errors.append(f"{label}: enter a whole Total Qty.")
+            if average is None or average < 0:
+                errors.append(f"{label}: enter a Buy Avg.")
+
+        if original:
+            order_ids = _source_order_ids(original[ORDER_SOURCE_COLUMN]) & today_order_ids
+            if order_ids and (
+                "symbol" in changes or order_ids - _source_order_ids(record[ORDER_SOURCE_COLUMN])
+            ):
+                errors.append(
+                    f"{label}: today's orders use this batch, so its Symbol and Source Order IDs "
+                    "can't change today. The next Fetch Holdings would save the orders again."
+                )
+            updates[record["id"]] = changes
         else:
-            inserts.append(values)
+            inserts.append(record)
+        if is_batch and {
+            "symbol", "batch_qty", "batch_price", "holding_status", "exit_qty",
+        } & set(changes):
+            recalculate.update(filter(None, (symbol, original and original["symbol"])))
 
-    deletes = [row_id for row_id in original_by_id if row_id not in kept_ids]
-    if set(deletes) & (protected_ids or set()):
-        errors.append(
-            "A batch used by one of today's orders can't be deleted today, because the next "
-            "Fetch Holdings would save that order again. Change its quantity instead."
-        )
-    if deletes and not kept_ids and not inserts:
-        errors.append("Keep at least one batch. If you sold all the shares, record them as sold.")
-    return {"updates": updates, "inserts": inserts, "deletes": deletes, "errors": errors}
+    kept_ids = {record["id"] for record in edited_records}
+    deletes = [row_id for row_id in originals if row_id not in kept_ids]
+    for row_id in deletes:
+        original = originals[row_id]
+        if original["row_type"] == "BATCH":
+            recalculate.add(original["symbol"])
+        if _source_order_ids(original[ORDER_SOURCE_COLUMN]) & today_order_ids:
+            errors.append(
+                f"{original['symbol']}: a batch used by one of today's orders can't be deleted "
+                "today, because the next Fetch Holdings would save the order again."
+            )
+
+    def _group(records: Any, row_type: str) -> dict[str, list[dict[str, Any]]]:
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for record in records:
+            if record["row_type"] == row_type and record["symbol"]:
+                groups.setdefault(record["symbol"], []).append(record)
+        return groups
+
+    old_summaries, old_batches = (_group(originals.values(), kind) for kind in ("SUMMARY", "BATCH"))
+    summaries, batches = (_group(result, kind) for kind in ("SUMMARY", "BATCH"))
+    touched = set(recalculate)
+    for row_id in [*updates, *deletes]:
+        touched.add(originals[row_id]["symbol"])
+    touched.update(record["symbol"] for record in result if record["id"] in updates)
+    touched.discard(None)
+    summary_isins = {
+        record["isin"]: record["symbol"]
+        for records in summaries.values()
+        for record in records
+        if record["isin"]
+    }
+    for symbol in sorted(touched):
+        if len(summaries.get(symbol, [])) > max(len(old_summaries.get(symbol, [])), 1):
+            errors.append(f"{symbol}: it already has a summary row.")
+        if symbol in old_batches and symbol not in batches and symbol in summaries:
+            errors.append(
+                f"{symbol}: its summary has no batches left. Mark the batches Exited if you sold "
+                "them, or delete the summary too to remove the stock."
+            )
+        if symbol in old_summaries and symbol not in summaries and symbol in batches:
+            errors.append(f"{symbol}: its batches still need the summary row. Change or delete them too.")
+        if symbol in recalculate and symbol not in summaries:
+            other_symbol = next(
+                (summary_isins[row["isin"]] for row in batches.get(symbol, []) if row["isin"] in summary_isins),
+                None,
+            )
+            if other_symbol:
+                errors.append(
+                    f"{symbol}: its summary is stored as {other_symbol}. Use the same Symbol on both."
+                )
+        if symbol in recalculate and symbol not in old_batches and symbol in batches:
+            # The new batches replace a summary that was saved without any.
+            summary_quantity = sum(
+                row["total_qty"] or 0
+                for row in old_summaries.get(symbol, [])
+                if not _is_exited_status(row["holding_status"])
+            )
+            batch_quantity = sum(row["batch_qty"] or 0 for row in batches[symbol])
+            if batch_quantity < summary_quantity:
+                errors.append(
+                    f"{symbol}: the summary holds {int(summary_quantity)} share(s) without batches. "
+                    "Add batches for all of them."
+                )
+
+    batch_isins = {row["isin"] for rows in batches.values() for row in rows if row["isin"]}
+    for record in result:
+        changes = updates.get(record["id"], {}) if record["id"] else {}
+        if (
+            record["row_type"] == "SUMMARY"
+            and {"total_qty", "buy_avg", "holding_status"} & set(changes)
+            and (record["symbol"] in batches or record["isin"] in batch_isins)
+        ):
+            errors.append(
+                f"{record['symbol']}: Total Qty, Buy Avg and Status are calculated from its batches. "
+                "Edit the batches instead."
+            )
+    return {
+        "updates": updates,
+        "inserts": inserts,
+        "deletes": deletes,
+        "errors": list(dict.fromkeys(errors)),
+        "symbols": touched,
+        "recalculate": {symbol for symbol in recalculate if symbol in batches},
+    }
 
 
-def save_batch_edits(
-    symbol: str,
+def save_breakdown_edits(
     original_df: pd.DataFrame,
     plan: dict[str, Any],
     ltp_by_symbol: dict[str, float],
-    *,
-    isin: str | None = None,
-) -> None:
-    """Write the planned batch changes, then update the summary from the batches."""
-    symbol_df = load_holdings_breakdown_for_symbols([symbol])
-    current_df = build_batch_editor_rows(symbol_df, symbol)
-    shown_batches, current_batches = (
-        frame[frame[BATCH_EDITOR_ID_COLUMN].notna()].reset_index(drop=True)
-        for frame in (original_df, current_df)
-    )
-    if not shown_batches.equals(current_batches):
+) -> str | None:
+    """Write the planned changes and update the affected summaries; return a warning, if any."""
+    saved_df = load_holdings_breakdown_from_supabase()
+
+    def _touched_records(editor_df: pd.DataFrame) -> dict[str, dict[str, Any]]:
+        return {
+            record["id"]: record
+            for record in _breakdown_editor_records(editor_df)
+            if record["symbol"] in plan["symbols"]
+        }
+
+    saved_records = _touched_records(build_breakdown_editor_rows(saved_df))
+    if saved_records != _touched_records(original_df):
         raise ValueError(
-            f"{symbol}'s batches changed since this table was opened. Nothing was saved; "
-            "check the reloaded batches and edit again."
+            "These holdings changed since the table was opened. Nothing was saved; "
+            "check the reloaded rows and edit again."
         )
 
-    batches = {str(_row_id(row)): row for row in _active_symbol_batches(symbol_df, symbol)}
-    details = {
-        "row_type": "BATCH",
-        "symbol": symbol,
-        "sector": _canonical_symbol_sector(symbol_df),
-        "isin": _canonical_symbol_isin(symbol_df) or _normalized_symbol_value(isin) or None,
+    def _record(values: dict[str, Any]) -> dict[str, Any]:
+        """Add the stored amounts that depend on the edited values."""
+        record = _recompute_breakdown_record(values, ltp_by_symbol)
+        if _is_exited_status(values["holding_status"]) and values["row_type"] == "BATCH":
+            record["present_value"] = values["exit_qty"] * values["exit_price"]
+            record.pop("ltp", None)
+        return record
+
+    symbol_keys = (
+        saved_df["symbol"].apply(_normalized_symbol_value)
+        if "symbol" in saved_df.columns
+        else pd.Series(dtype=object)
+    )
+    for insert in plan["inserts"]:
+        symbol_df = saved_df[symbol_keys.eq(insert["symbol"])]
+        record = {key: value for key, value in insert.items() if key != "id"}
+        record["sector"] = record["sector"] or _canonical_symbol_sector(symbol_df)
+        record["isin"] = record["isin"] or _canonical_symbol_isin(symbol_df)
+        insert_holdings_breakdown_row(_record(record))
+
+    amount_fields = {
+        "trade_date", "total_qty", "buy_avg", "batch_qty", "batch_price",
+        "holding_status", "exit_qty", "exit_price",
     }
-    for values in plan["inserts"]:
-        insert_holdings_breakdown_row(
-            _recompute_breakdown_record({**details, **values}, ltp_by_symbol)
-        )
     for row_id, changes in plan["updates"].items():
-        batch = batches[row_id]
-        record = _recompute_breakdown_record(
-            {
-                "row_type": "BATCH",
-                "symbol": symbol,
-                "trade_date": batch.get("trade_date"),
-                "batch_qty": batch.get("batch_qty"),
-                "batch_price": batch.get("batch_price"),
-                "ltp": batch.get("ltp"),
-                **changes,
-            },
-            ltp_by_symbol,
-        )
-        update_holdings_breakdown_row(_row_id(batch), record)
+        record = dict(changes)
+        values = {**saved_records[row_id], **changes}
+        if amount_fields & set(changes) and not (
+            _is_exited_status(values["holding_status"])
+            and None in (values["exit_qty"], values["exit_price"])
+        ):
+            calculated = _record(values)
+            record.update(
+                {
+                    key: calculated[key]
+                    for key in ("age_days", "invested", "ltp", "present_value", "pnl")
+                    if calculated.get(key) is not None
+                }
+            )
+        update_holdings_breakdown_row(row_id, record)
     for row_id in plan["deletes"]:
-        delete_holdings_breakdown_row(_row_id(batches[row_id]))
-    _recalculate_or_create_holdings_summary(symbol, ltp_by_symbol)
+        delete_holdings_breakdown_row(row_id)
+    for symbol in sorted(plan["recalculate"]):
+        _recalculate_or_create_holdings_summary(symbol, ltp_by_symbol)
+
+    if any("holding_status" in changes for changes in plan["updates"].values()) or any(
+        _is_exited_status(insert["holding_status"]) for insert in plan["inserts"]
+    ):
+        try:
+            sync_exited_holdings_index()
+        except Exception as exc:
+            return f"The Exited Holdings index could not be updated: {exc}"
+    return None
 
 
-def _finish_breakdown_correction(symbol: str, level: str, message: str) -> None:
-    """Reload the stock and rerun, so the page always shows what is really saved."""
-    try:
-        _refresh_holdings_breakdown_state_for_symbols([symbol])
-    except Exception as exc:
-        level, message = "warning", f"{message} The breakdown could not be reloaded: {exc}"
-    st.session_state[BREAKDOWN_CORRECTION_MESSAGE_KEY] = (level, message)
-    st.rerun()
+def _toggle_breakdown_editor() -> None:
+    st.session_state[BREAKDOWN_EDITOR_VISIBLE_KEY] = not st.session_state.get(
+        BREAKDOWN_EDITOR_VISIBLE_KEY, False
+    )
 
 
-def _render_sold_shares_form(
-    symbol: str, quantity: int, ltp_by_symbol: dict[str, float]
-) -> None:
-    with st.form(f"correct_breakdown_sold_{symbol}"):
-        st.markdown("**Sold these shares?** Record the sale and the oldest batches are reduced first.")
-        quantity_col, date_col, price_col = st.columns(3)
-        sold_quantity = quantity_col.number_input(
-            "Qty sold", min_value=1, max_value=quantity, value=quantity, step=1
-        )
-        sold_date = date_col.date_input("Sale date", value=date.today(), max_value=date.today())
-        sold_price = price_col.number_input("Sale price", min_value=0.0, value=0.0, format="%.2f")
-        submitted = st.form_submit_button("Record sale", type="primary")
-    if not submitted:
-        return
-    if sold_price <= 0:
-        st.error("Enter the sale price.")
-        return
-    try:
-        saved_quantity = _apply_fifo_sell_suggestion(
-            symbol,
-            int(sold_quantity),
-            exit_date=sold_date,
-            exit_price=float(sold_price),
-            source_order_id=None,
-            ltp_by_symbol=ltp_by_symbol,
-        )
-        result = ("success", f"{symbol}: recorded {saved_quantity} share(s) sold.")
-    except Exception as exc:
-        result = ("error", f"{symbol}: the sale was not fully saved. Check the batches. {exc}")
-    _finish_breakdown_correction(symbol, *result)
-
-
-def render_breakdown_correction(
-    comparison_df: pd.DataFrame,
-    holdings_df: pd.DataFrame,
+@st.fragment
+def render_breakdown_editor(
     breakdown_df: pd.DataFrame,
-    suggestions: pd.DataFrame,
     orders: list[dict[str, Any]],
     ltp_by_symbol: dict[str, float],
 ) -> None:
-    """Edit the batches of one mismatched stock against its Kite quantity."""
-    message = st.session_state.pop(BREAKDOWN_CORRECTION_MESSAGE_KEY, None)
+    """Show every breakdown row in one editable table. Edits rerun only this part of the page."""
+    is_visible = st.session_state.get(BREAKDOWN_EDITOR_VISIBLE_KEY, False)
+    st.button(
+        "Hide all breakdown holdings" if is_visible else "Show all breakdown holdings",
+        key="holdings_breakdown_editor_toggle",
+        on_click=_toggle_breakdown_editor,
+    )
+    message = st.session_state.pop(BREAKDOWN_EDITOR_MESSAGE_KEY, None)
     if message:
         getattr(st, message[0])(message[1])
-    mismatches = comparison_df[~comparison_df["Status"].astype(str).str.startswith("Matches")]
-    if mismatches.empty:
-        return
-    status_by_symbol = dict(zip(mismatches["Symbol"], mismatches["Status"]))
-    symbol = st.selectbox(
-        "Select a mismatched stock to correct",
-        list(status_by_symbol),
-        index=None,
-        placeholder="Select a stock",
-        key="holdings_breakdown_correction_symbol",
-        format_func=lambda value: f"{value} — {status_by_symbol.get(value, '')}",
-    )
-    if not symbol:
+    if not is_visible:
         return
 
-    comparison = mismatches[mismatches["Symbol"].eq(symbol)].iloc[0]
-    symbol_suggestions = (
-        suggestions[suggestions["Symbol"].eq(symbol)] if not suggestions.empty else suggestions
-    )
-    original_df = build_batch_editor_rows(breakdown_df, symbol, symbol_suggestions)
-    saved_quantity = sum(
-        _active_batch_exit_qty(batch) for batch in _active_symbol_batches(breakdown_df, symbol)
-    )
-    table_quantity = int(comparison["Breakdown Qty"])
-    if table_quantity and saved_quantity != table_quantity and (
-        saved_quantity or original_df.empty
-    ):
-        st.info(
-            f"{symbol}'s batches are stored under more than one symbol, so they can't be corrected "
-            "here. Use the holding selector below."
-        )
+    original_df = build_breakdown_editor_rows(breakdown_df, ltp_by_symbol)
+    if original_df.empty:
+        st.info("No holdings breakdown found in Supabase.")
         return
+    st.caption(
+        "Added rows are saved as batches. Total Qty, Buy Avg and Status of a stock with batches "
+        "are calculated from them, and so are the amounts on the right."
+    )
 
-    needs_order_review = comparison["Status"] == "Today's order needs review"
-    if needs_order_review:
-        st.info(
-            "Correct the batches to what you held before today's unsaved order, save, then click "
-            "Fetch Holdings to apply the order."
-        )
-    for note in symbol_suggestions.get(BREAKDOWN_SUGGESTION_COLUMN, pd.Series(dtype=object)).unique():
-        if not original_df[BATCH_EDITOR_ID_COLUMN].notna().all():
-            st.caption(f"The last row is suggested and not saved yet. {note}.")
+    def _options(column: str, *defaults: str) -> list[str]:
+        return sorted({*defaults, *original_df[column].dropna()})
 
-    signature = hashlib.sha1(original_df.to_csv(index=False).encode("utf-8")).hexdigest()[:10]
+    number = st.column_config.NumberColumn
+    column_config = {
+        BREAKDOWN_EDITOR_ID_COLUMN: None,
+        "Date": st.column_config.DateColumn("Date"),
+        "Exit Date": st.column_config.DateColumn("Exit Date"),
+        "Trade Type": st.column_config.SelectboxColumn(
+            "Trade Type", options=_options("Trade Type", "MTF", "BONUS")
+        ),
+        "Status": st.column_config.SelectboxColumn("Status", options=_options("Status", "Exited")),
+        **{column: number(column, format="%d", min_value=0, step=1) for column in ("Total Qty", "Batch Qty", "Exit Qty")},
+        **{column: number(column, format="%.2f", min_value=0.0) for column in ("Buy Avg", "Batch Price", "Exit Price")},
+        **{column: number(column, format="%.2f") for column in ("Invested", "LTP", "Present", "P&L")},
+        "P&L %": number("P&L %", format="%.2f%%"),
+    }
+    editable_df = original_df.drop(columns=BREAKDOWN_EDITOR_CALCULATED_COLUMNS)
+    signature = hashlib.sha1(editable_df.to_csv(index=False).encode("utf-8")).hexdigest()[:10]
     edited_df = st.data_editor(
         original_df,
         width="stretch",
+        height=_dataframe_height(len(original_df), max_rows=18),
         hide_index=True,
         num_rows="dynamic",
-        column_config={
-            BATCH_EDITOR_ID_COLUMN: None,
-            "Date": st.column_config.DateColumn("Date", max_value=date.today()),
-            "Qty": st.column_config.NumberColumn("Qty", min_value=1, step=1, format="%d"),
-            "Price": st.column_config.NumberColumn("Price", min_value=0.0, format="%.2f"),
-            "MTF?": st.column_config.CheckboxColumn("MTF?", default=False),
-            "Bonus?": st.column_config.CheckboxColumn("Bonus?", default=False),
-        },
-        key=f"correct_breakdown_editor_{symbol}_{signature}",
+        disabled=["Row Type", *BREAKDOWN_EDITOR_CALCULATED_COLUMNS],
+        column_config=column_config,
+        key=f"holdings_breakdown_all_rows_{signature}",
     )
-
-    quantities = pd.to_numeric(edited_df["Qty"], errors="coerce").fillna(0)
-    prices = pd.to_numeric(edited_df["Price"], errors="coerce").fillna(0)
-    total = int(quantities.sum())
-    target = table_quantity + int(comparison["Difference"])
-    total_col, average_col, kite_col = st.columns(3)
-    total_col.metric("Batch total", total)
-    average_col.metric("Buy average", f"{(quantities * prices).sum() / total:,.2f}" if total else "-")
-    if needs_order_review:
-        kite_col.metric("Kite quantity", int(comparison["Kite Qty"]))
-    else:
-        kite_col.metric(
-            "Kite quantity",
-            target,
-            delta="Matches" if total == target else f"{total - target:+d} in batches",
-            delta_color="normal" if total == target else "off",
-            help="Allows for today's trades that Kite has not moved into holdings yet.",
-        )
 
     today_order_ids = {event["order_id"] for event in _today_holdings_order_events(orders)}
-    protected_ids = {
-        str(_row_id(batch))
-        for batch in _active_symbol_batches(breakdown_df, symbol)
-        if _source_order_ids(batch.get(ORDER_SOURCE_COLUMN)) & today_order_ids
-    }
-    plan = plan_batch_edits(original_df, edited_df, protected_ids)
+    plan = plan_breakdown_edits(original_df, edited_df, today_order_ids)
     for error in plan["errors"]:
         st.error(error)
-    change_count = sum(len(plan[key]) for key in ("inserts", "updates", "deletes"))
-    if change_count:
+    counts = [len(plan[key]) for key in ("inserts", "updates", "deletes")]
+    if any(counts):
         st.caption(
-            f"To save: {len(plan['inserts'])} added, {len(plan['updates'])} changed, "
-            f"{len(plan['deletes'])} deleted."
+            f"To save: {counts[0]} added, {counts[1]} changed, {counts[2]} deleted. "
+            "Deleted rows can't be restored."
         )
-    summary_differs = comparison["Status"] == "Summary differs from batches"
-    if summary_differs and not change_count:
-        st.caption("The batches match Kite. Save to update the summary from them.")
-    if st.button(
-        f"Save {symbol} batches",
+    if not st.button(
+        "Save breakdown changes",
         type="primary",
-        key=f"correct_breakdown_save_{symbol}",
-        disabled=bool(plan["errors"]) or not (change_count or summary_differs),
+        key="holdings_breakdown_editor_save",
+        disabled=bool(plan["errors"]) or not any(counts),
     ):
-        holding = holdings_df[
-            holdings_df["tradingsymbol"].apply(_normalized_symbol_value).eq(symbol)
-        ]
-        isin = holding.iloc[0].get("isin") if not holding.empty else None
-        try:
-            save_batch_edits(symbol, original_df, plan, ltp_by_symbol, isin=isin)
-            result = ("success", f"{symbol}: batches and summary saved.")
-        except Exception as exc:
-            result = ("error", f"{symbol}: {exc}")
-        _finish_breakdown_correction(symbol, *result)
-
-    exit_quantity = int(
-        pd.to_numeric(
-            symbol_suggestions.get("Exit Qty", pd.Series(dtype=float)), errors="coerce"
-        ).fillna(0).sum()
-    )
-    if exit_quantity and not change_count:
-        _render_sold_shares_form(symbol, exit_quantity, ltp_by_symbol)
+        return
+    try:
+        warning = save_breakdown_edits(original_df, plan, ltp_by_symbol)
+        names = ", ".join(sorted(plan["symbols"]))
+        result = ("warning", f"Saved {names}. {warning}") if warning else ("success", f"Saved {names}.")
+    except Exception as exc:
+        result = ("error", f"Could not save all changes. Check the reloaded rows. {exc}")
+    try:
+        _load_holdings_breakdown_state()
+    except Exception as exc:
+        result = ("warning", f"{result[1]} The breakdown could not be reloaded: {exc}")
+    st.session_state[BREAKDOWN_EDITOR_MESSAGE_KEY] = result
+    st.rerun()
 
 
 def is_holdings_order(order: dict[str, Any]) -> bool:
@@ -2214,88 +2302,6 @@ def order_breakdown_status(order: dict[str, Any], holdings_breakdown_df: pd.Data
         # Later sells reduce the bought batch, so finding the order is enough.
         return "Saved" if applied else "Needs review"
     return "Saved" if quantity and applied >= quantity else "Needs review"
-
-
-def build_today_breakdown_changes(
-    orders: list[dict[str, Any]],
-    holdings_breakdown_df: pd.DataFrame,
-) -> pd.DataFrame:
-    """List each batch added, reduced or exited by today's orders."""
-    changes: list[dict[str, Any]] = []
-    for event in _today_holdings_order_events(orders):
-        base = {
-            "Time": event["timestamp"][11:19],
-            "Symbol": event["symbol"],
-            "Order ID": event["order_id"],
-        }
-        if event["side"] == "BUY":
-            if _order_source_applied_quantity(holdings_breakdown_df, event["order_id"], "BUY"):
-                changes.append(
-                    {
-                        **base,
-                        "Change": "Batch added",
-                        "Qty": event["quantity"],
-                        "Batch Date": event["date"],
-                        "Buy Price": event["price"],
-                        "Sell Price": None,
-                        "P&L": None,
-                    }
-                )
-            continue
-        for _, row in holdings_breakdown_df.iterrows():
-            quantity = _row_sold_quantity(row, event["order_id"])
-            if not quantity:
-                continue
-            order_ids = list(_source_order_quantities(row.get(ORDER_SOURCE_COLUMN)))
-            closed_batch = (
-                _is_exited_status(row.get("holding_status")) and order_ids[-1] == event["order_id"]
-            )
-            buy_price = _record_numeric_value(row.get("batch_price"))
-            sell_price = event["price"]
-            changes.append(
-                {
-                    **base,
-                    "Change": "Batch exited" if closed_batch else "Batch reduced",
-                    "Qty": quantity,
-                    "Batch Date": _parse_trade_date(row.get("trade_date")),
-                    "Buy Price": buy_price,
-                    "Sell Price": sell_price,
-                    "P&L": (
-                        quantity * (sell_price - buy_price)
-                        if buy_price is not None
-                        else None
-                    ),
-                }
-            )
-    columns = [
-        "Time", "Symbol", "Change", "Qty", "Batch Date",
-        "Buy Price", "Sell Price", "P&L", "Order ID",
-    ]
-    return pd.DataFrame(changes, columns=columns)
-
-
-def display_breakdown_for_symbols(
-    holdings_breakdown_df: pd.DataFrame,
-    symbols: list[str],
-    ltp_by_symbol: dict[str, float],
-) -> None:
-    """Show the read-only summary and active batches of the given symbols."""
-    if holdings_breakdown_df.empty or "symbol" not in holdings_breakdown_df.columns:
-        return
-    symbol_keys = holdings_breakdown_df["symbol"].apply(_normalized_symbol_value)
-    selected_df = holdings_breakdown_df[symbol_keys.isin(_normalized_symbol_values(symbols))]
-    if selected_df.empty:
-        return
-    enriched_df, _ = enrich_holdings_breakdown_with_ltp(selected_df, ltp_by_symbol)
-    active_df = _active_breakdown_df(enriched_df)
-    if active_df.empty:
-        return
-    # The preview groups batches under the summary row that precedes them.
-    active_df = active_df.assign(
-        _symbol_key=active_df["symbol"].apply(_normalized_symbol_value),
-        _is_batch=active_df["row_type"].astype(str).str.upper().str.strip().eq("BATCH"),
-    ).sort_values(["_symbol_key", "_is_batch"], kind="stable")
-    display_holdings_breakdown_preview(active_df.drop(columns=["_symbol_key", "_is_batch"]))
 
 
 def _row_sold_quantity(row: pd.Series, order_id: str) -> int:

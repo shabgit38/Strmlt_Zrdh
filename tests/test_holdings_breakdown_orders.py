@@ -500,9 +500,6 @@ class TodayOrderSyncTests(unittest.TestCase):
         self.assertEqual(
             {getHldgBrk.order_breakdown_status(order, table.load()) for order in orders}, {"Saved"}
         )
-        changes = getHldgBrk.build_today_breakdown_changes(orders, table.load())
-        self.assertEqual(changes["Change"].tolist(), ["Batch added", "Batch reduced", "Batch exited"])
-        self.assertEqual(changes["P&L"].tolist()[1:], [60.0, 100.0])
 
     def test_batch_is_exited_only_after_its_last_share_is_sold(self):
         table = FakeBreakdownTable([summary_row(10), batch_row(10, 100.0)])
@@ -516,9 +513,6 @@ class TodayOrderSyncTests(unittest.TestCase):
         self.assertEqual(len(table.rows), 2)
         self.assertEqual(table.exits(), [(100.0, 6, 130.0)])
         self.assertEqual(table.summary("ABC")["holding_status"], "Exited")
-        changes = getHldgBrk.build_today_breakdown_changes([first, second], table.load())
-        self.assertEqual(changes["Change"].tolist(), ["Batch reduced", "Batch exited"])
-        self.assertEqual(changes["P&L"].tolist(), [80.0, 180.0])
 
         writes = table.writes
         table.sync([first, second])
@@ -560,8 +554,6 @@ class TodayOrderSyncTests(unittest.TestCase):
         table.sync(orders)
         self.assertEqual(table.exits(), [(100.0, 5, 104.0)])
         self.assertEqual(table.summary("ABC")["holding_status"], "Exited")
-        changes = getHldgBrk.build_today_breakdown_changes(orders, table.load())
-        self.assertEqual(changes["Qty"].tolist(), [5, 5])
 
     def test_non_holding_orders_are_ignored(self):
         table = FakeBreakdownTable([])
@@ -684,68 +676,128 @@ class KiteComparisonTests(unittest.TestCase):
                     self.assertEqual(suggested, price)
 
 
-class BatchEditorTests(unittest.TestCase):
+class BreakdownEditorTests(unittest.TestCase):
     def setUp(self):
-        self.table = FakeBreakdownTable(
-            [
-                summary_row(15),
-                batch_row(10, 100.0, "2026-01-01", source_order_ids="old"),
-                batch_row(5, 130.0, "2026-02-01"),
-            ]
+        self.use(
+            summary_row(15),
+            batch_row(10, 100.0, "2026-01-01", source_order_ids="old"),
+            batch_row(5, 130.0, "2026-02-01"),
+            {**summary_row(4), "symbol": "SOLO", "trade_type": "MTF"},
         )
-        self.original = getHldgBrk.build_batch_editor_rows(self.table.load(), "ABC")
 
-    def new_row(self, quantity, price, **extra):
-        return pd.DataFrame(
-            [{"Date": pd.Timestamp("2026-03-01"), "Qty": quantity, "Price": price, **extra}]
+    def use(self, *rows):
+        self.table = FakeBreakdownTable(rows)
+        self.table.update = lambda row_id, record, update=self.table.update: update(int(row_id), record)
+        self.table.delete = lambda row_id, delete=self.table.delete: delete(int(row_id))
+        self.original = getHldgBrk.build_breakdown_editor_rows(self.table.load())
+
+    def edit(self, row_id=None, **values):
+        """Return the table with one row changed, or with a new row when row_id is None."""
+        values = {key.replace("_", " "): value for key, value in values.items()}
+        edited = self.original.copy()
+        if row_id is None:
+            return pd.concat([edited, pd.DataFrame([values])], ignore_index=True)
+        for column, value in values.items():
+            edited.loc[edited["_row_id"].eq(str(row_id)), column] = value
+        return edited
+
+    def without(self, *row_ids):
+        return self.original[~self.original["_row_id"].isin([str(row_id) for row_id in row_ids])]
+
+    def errors(self, edited, today_order_ids=None):
+        return " ".join(
+            getHldgBrk.plan_breakdown_edits(self.original, edited, today_order_ids)["errors"]
         )
 
     def save(self, edited):
-        plan = getHldgBrk.plan_batch_edits(self.original, edited)
+        plan = getHldgBrk.plan_breakdown_edits(self.original, edited)
         self.assertEqual(plan["errors"], [])
-        self.table.run(getHldgBrk.save_batch_edits, "ABC", self.original, plan, {})
+        self.table.run(getHldgBrk.save_breakdown_edits, self.original, plan, {})
+
+    def row(self, row_id):
+        return next(row for row in self.table.rows if row["id"] == row_id)
+
+    def test_all_rows_are_shown_and_unchanged_rows_are_not_written(self):
+        self.use(summary_row(0, holding_status="Exited"), batch_row(4, 100.0, holding_status="Exited", exit_qty=4, exit_price=120.0))
+        self.assertEqual(self.original["Row Type"].tolist(), ["SUMMARY", "BATCH"])
+        self.assertEqual(self.original.loc[1, "P&L"], 80.0)
+        plan = getHldgBrk.plan_breakdown_edits(self.original, self.edit(Symbol=None))
+        self.assertFalse(plan["updates"] or plan["inserts"] or plan["deletes"] or plan["errors"])
 
     def test_change_add_and_delete_update_the_summary(self):
-        edited = self.original.copy()
-        edited.loc[0, "Qty"] = 8
-        edited = pd.concat([edited.drop(index=1), self.new_row(2, 150.0)], ignore_index=True)
-        self.save(edited)
-        batches = [row for row in self.table.rows if row["row_type"] == "BATCH"]
-        self.assertEqual([(row["batch_qty"], row["batch_price"]) for row in batches], [(8, 100.0), (2, 150.0)])
-        self.assertEqual(batches[0]["source_order_ids"], "old")
-        self.assertEqual(self.table.summary("ABC")["total_qty"], 10)
-        self.assertEqual(self.table.summary("ABC")["buy_avg"], 110.0)
+        self.save(self.edit(2, Batch_Qty=8))
+        self.assertEqual(self.table.summary("ABC")["total_qty"], 13)
+        self.assertEqual(self.row(2)["source_order_ids"], "old")
+        self.setUp()
+        self.save(self.edit(Symbol="abc", Date=pd.Timestamp("2026-03-01"), Batch_Qty=5, Batch_Price=160.0))
+        self.assertEqual((self.table.summary("ABC")["total_qty"], self.table.summary("ABC")["buy_avg"]), (20, 122.5))
+        self.setUp()
+        self.save(self.without(3))
+        self.assertEqual((self.table.summary("ABC")["total_qty"], self.table.summary("ABC")["buy_avg"]), (10, 100.0))
 
-    def test_unchanged_table_and_blank_rows_need_no_writes(self):
-        edited = pd.concat(
-            [self.original, pd.DataFrame([{"MTF?": False, "Bonus?": False}])], ignore_index=True
-        )
-        self.assertEqual(
-            getHldgBrk.plan_batch_edits(self.original, edited),
-            {"updates": {}, "inserts": [], "deletes": [], "errors": []},
+    def test_details_only_edit_writes_one_row(self):
+        self.save(self.edit(2, Sector="Banks"))
+        self.assertEqual((self.table.writes, self.row(2)["sector"]), (1, "Banks"))
+
+    def test_exit_and_reopen_a_batch(self):
+        exit_values = {"Status": "Exited", "Exit_Date": pd.Timestamp("2026-03-01"), "Exit_Price": 150.0}
+        self.assertIn("Exited needs an Exit Date", self.errors(self.edit(2, Status="Exited")))
+        self.assertIn("equal to Batch Qty", self.errors(self.edit(2, Exit_Qty=4, **exit_values)))
+        self.save(self.edit(2, Exit_Qty=10, **exit_values))
+        self.assertEqual(self.table.summary("ABC")["total_qty"], 5)
+        self.assertEqual(self.row(2)["present_value"], 1500.0)
+        self.original = getHldgBrk.build_breakdown_editor_rows(self.table.load())
+        self.save(self.edit(2, Status=None))
+        self.assertEqual(self.table.summary("ABC")["total_qty"], 15)
+        self.assertIsNone(self.row(2)["exit_price"])
+
+    def test_summary_amounts_are_editable_only_without_batches(self):
+        self.assertIn("calculated from its batches", self.errors(self.edit(1, Total_Qty=20)))
+        self.save(self.edit(4, Total_Qty=6, Buy_Avg=50.0))
+        self.assertEqual((self.row(4)["total_qty"], self.row(4)["invested"]), (6, 300.0))
+        self.assertIn(
+            "holds 4 share(s) without batches",
+            self.errors(self.edit(Symbol="SOLO", Date=pd.Timestamp("2026-03-01"), Batch_Qty=1, Batch_Price=9.0)),
         )
 
-    def test_invalid_rows_are_rejected(self):
-        for quantity, price, extra in (
-            (None, 10.0, {}), (0, 10.0, {}), (1.5, 10.0, {}), (5, None, {}), (5, 0.0, {}),
-            (5, 0.0, {"MTF?": True, "Bonus?": True}), (5, 10.0, {"Date": pd.Timestamp("2999-01-01")}),
+    def test_invalid_values_are_rejected(self):
+        valid = {"Symbol": "ABC", "Date": pd.Timestamp("2026-03-01"), "Batch_Qty": 5, "Batch_Price": 10.0}
+        self.assertEqual(self.errors(self.edit(**valid)), "")
+        self.assertEqual(self.errors(self.edit(**{**valid, "Batch_Price": 0.0, "Trade_Type": "BONUS"})), "")
+        for change in (
+            {"Symbol": None}, {"Date": None}, {"Date": pd.Timestamp("2999-01-01")}, {"Batch_Qty": 0},
+            {"Batch_Qty": 1.5}, {"Batch_Price": None}, {"Batch_Price": 0.0}, {"Total_Qty": 5},
+            {"Exit_Price": 5.0},
         ):
-            with self.subTest(quantity=quantity, price=price, extra=extra):
-                edited = pd.concat([self.original, self.new_row(quantity, price, **extra)], ignore_index=True)
-                self.assertTrue(getHldgBrk.plan_batch_edits(self.original, edited)["errors"])
-        bonus = pd.concat([self.original, self.new_row(5, 0.0, **{"Bonus?": True})], ignore_index=True)
-        plan = getHldgBrk.plan_batch_edits(self.original, bonus)
-        self.assertEqual((plan["errors"], plan["inserts"][0]["trade_type"]), ([], "BONUS"))
+            with self.subTest(change=change):
+                self.assertTrue(self.errors(self.edit(**{**valid, **change})))
 
-    def test_deletes_that_would_lose_shares_are_rejected(self):
-        plan = getHldgBrk.plan_batch_edits(self.original, self.original.iloc[1:], {"2"})
-        self.assertIn("today's orders", plan["errors"][0])
-        plan = getHldgBrk.plan_batch_edits(self.original, self.original.iloc[:0])
-        self.assertIn("Keep at least one batch", plan["errors"][0])
+    def test_summaries_and_batches_stay_together(self):
+        self.assertIn("no batches left", self.errors(self.without(2, 3)))
+        self.assertIn("still need the summary", self.errors(self.without(1)))
+        self.assertIn("still need the summary", self.errors(self.edit(1, Symbol="NEW")))
+        self.assertIn("already has a summary", self.errors(self.edit(4, Symbol="ABC")))
+        self.save(self.without(1, 2, 3))
+        self.assertEqual([row["symbol"] for row in self.table.rows], ["SOLO"])
 
-    def test_save_stops_when_batches_changed_elsewhere(self):
+    def test_renaming_a_whole_stock_keeps_its_totals(self):
         edited = self.original.copy()
-        edited.loc[0, "Qty"] = 8
+        edited.loc[edited["Symbol"].eq("ABC"), "Symbol"] = "NEW"
+        self.save(edited)
+        self.assertEqual(self.table.summary("NEW")["total_qty"], 15)
+        self.assertEqual(len(self.table.rows), 4)
+
+    def test_batches_whose_summary_has_another_symbol_are_protected(self):
+        self.use(summary_row(5, isin="IN1"), {**batch_row(5, 100.0, isin="IN1"), "symbol": "ABC-GB"})
+        self.assertIn("stored as ABC", self.errors(self.edit(2, Batch_Qty=4)))
+        self.assertIn("calculated from its batches", self.errors(self.edit(1, Total_Qty=4)))
+
+    def test_todays_order_links_cannot_be_removed(self):
+        for edited in (self.without(2), self.edit(2, Symbol="SOLO"), self.edit(2, Source_Order_IDs="")):
+            self.assertIn("today", self.errors(edited, {"old"}))
+        self.assertEqual(self.errors(self.edit(2, Batch_Qty=8), {"old"}), "")
+
+    def test_save_stops_when_rows_changed_elsewhere(self):
         for change in (
             lambda: self.table.update(3, {"batch_qty": 4}),
             lambda: self.table.insert(batch_row(1, 90.0)),
@@ -754,16 +806,8 @@ class BatchEditorTests(unittest.TestCase):
             change()
             writes = self.table.writes
             with self.assertRaisesRegex(ValueError, "changed since"):
-                self.save(edited)
+                self.save(self.edit(2, Batch_Qty=8))
             self.assertEqual(self.table.writes, writes)
-
-    def test_new_stock_and_summary_without_batches_get_batches(self):
-        for rows, total in (([], 5), ([summary_row(10, trade_type="MTF", trade_date="2026-01-01")], 15)):
-            with self.subTest(total=total):
-                self.table = FakeBreakdownTable(rows)
-                self.original = getHldgBrk.build_batch_editor_rows(self.table.load(), "ABC")
-                self.save(pd.concat([self.original, self.new_row(5, 100.0)], ignore_index=True))
-                self.assertEqual(self.table.summary("ABC")["total_qty"], total)
 
 
 if __name__ == "__main__":

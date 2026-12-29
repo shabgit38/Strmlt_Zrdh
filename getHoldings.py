@@ -64,17 +64,14 @@ from getHldgBrk import (
     _render_symbol_discrepancy_forms,
     _style_pnl_columns,
     build_holdings_breakdown_order_suggestions,
-    build_holdings_breakdown_reconciliation_suggestions,
     build_holdings_comparison,
-    build_today_breakdown_changes,
     clean_holdings_breakdown_for_supabase,
-    display_breakdown_for_symbols,
     display_holdings_breakdown_df,
     display_exited_holdings_summary,
     enrich_holdings_breakdown_with_ltp,
     load_exited_holdings_breakdown_from_supabase,
     order_breakdown_status,
-    render_breakdown_correction,
+    render_breakdown_editor,
     upsert_holdings_breakdown_in_supabase,
     update_holdings_breakdown_from_orders,
 )
@@ -2112,26 +2109,6 @@ def _render_today_orders_for_breakdown() -> None:
         return
     st.dataframe(_today_orders_display_df(orders, breakdown_df), width="stretch", hide_index=True)
 
-    changes_df = build_today_breakdown_changes(orders, breakdown_df)
-    if changes_df.empty:
-        return
-    st.subheader("Today's Breakdown Changes")
-    st.dataframe(
-        _style_pnl_columns(changes_df),
-        width="stretch",
-        hide_index=True,
-        column_config={
-            "Qty": st.column_config.NumberColumn("Qty", format="%d"),
-            "Batch Date": st.column_config.DateColumn("Batch Date"),
-        },
-    )
-    st.markdown("**Updated breakdown for these holdings**")
-    display_breakdown_for_symbols(
-        breakdown_df,
-        changes_df["Symbol"].unique().tolist(),
-        st.session_state.get("ltp_by_symbol", {}),
-    )
-
 
 if "access_token" not in st.session_state:
     bootstrap_kite_app("Zerodha Holdings")
@@ -2426,6 +2403,11 @@ if selected_main_tab == "Holdings":
         breakdown_error = st.session_state.get("kite_holdings_breakdown_error")
         if breakdown_error:
             st.warning(f"Could not load holdings breakdown from Supabase: {breakdown_error}")
+        render_breakdown_editor(
+            _holdings_breakdown_state_df(),
+            st.session_state.get(TODAY_ORDERS_STATE_KEY, []),
+            st.session_state.get("ltp_by_symbol", {}),
+        )
         if kite_holdings_df is None:
             st.info("Fetch holdings to display holdings breakdown.")
         else:
@@ -2444,19 +2426,6 @@ if selected_main_tab == "Holdings":
                 sell_order_suggestions=sell_order_suggestions,
             )
             _render_breakdown_comparison(comparison_df)
-            render_breakdown_correction(
-                comparison_df,
-                kite_holdings_df,
-                holdings_breakdown_state_df,
-                build_holdings_breakdown_reconciliation_suggestions(
-                    kite_holdings_df,
-                    holdings_breakdown_state_df,
-                    sell_order_suggestions=sell_order_suggestions,
-                    orders=today_orders,
-                ),
-                today_orders,
-                st.session_state.get("ltp_by_symbol", {}),
-            )
             if not holding_symbols:
                 st.info("No holding symbols found.")
             else:
