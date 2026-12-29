@@ -2049,6 +2049,10 @@ def _render_breakdown_comparison(comparison_df: pd.DataFrame) -> None:
         return
     mismatches_df = comparison_df[~comparison_df["Status"].str.startswith("Matches")]
     st.subheader("Breakdown vs Kite")
+    st.info(
+        "Just manage the entries here. Don't work on this tab's logic anymore: "
+        "too much time has gone into it already, and it isn't worth more."
+    )
     st.caption(
         f"All {len(comparison_df)} stock(s) match."
         if mismatches_df.empty
