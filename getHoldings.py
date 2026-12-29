@@ -60,7 +60,6 @@ from getHldgBrk import (
     _mapped_holdings_upload_columns,
     _normalized_symbol_value,
     _refresh_holdings_breakdown_state_for_symbols,
-    _render_add_holdings_breakdown_entries_form,
     _render_symbol_discrepancy_forms,
     _style_pnl_columns,
     build_holdings_breakdown_order_suggestions,
@@ -1949,32 +1948,6 @@ def _holding_symbol_options(
     return sorted(kite_symbols | breakdown_symbols)
 
 
-def _filter_breakdown_for_holding(
-    holdings_breakdown_df: pd.DataFrame,
-    holdings_df: pd.DataFrame,
-    symbol: str,
-) -> pd.DataFrame:
-    symbol_key = _normalized_symbol_value(symbol)
-    if not symbol_key or holdings_breakdown_df.empty or "symbol" not in holdings_breakdown_df.columns:
-        return pd.DataFrame()
-
-    selected_rows = holdings_breakdown_df["symbol"].astype(str).str.upper().str.strip().eq(symbol_key)
-
-    if "isin" in holdings_breakdown_df.columns and "isin" in holdings_df.columns:
-        holding_rows = holdings_df[
-            holdings_df["tradingsymbol"].astype(str).str.upper().str.strip().eq(symbol_key)
-        ]
-        selected_isins = {
-            str(isin).upper().strip()
-            for isin in holding_rows["isin"].dropna()
-            if str(isin).strip()
-        }
-        if selected_isins:
-            selected_rows = selected_rows | holdings_breakdown_df["isin"].astype(str).str.upper().str.strip().isin(selected_isins)
-
-    return holdings_breakdown_df[selected_rows].copy()
-
-
 def _today_orders_display_df(
     orders: list[dict[str, Any]],
     holdings_breakdown_df: pd.DataFrame,
@@ -2074,19 +2047,20 @@ def _reload_kite_quantities(holdings_df: pd.DataFrame) -> pd.DataFrame:
 def _render_breakdown_comparison(comparison_df: pd.DataFrame) -> None:
     if comparison_df.empty:
         return
-    mismatch_count = int((~comparison_df["Status"].str.startswith("Matches")).sum())
+    mismatches_df = comparison_df[~comparison_df["Status"].str.startswith("Matches")]
     st.subheader("Breakdown vs Kite")
     st.caption(
-        f"{mismatch_count} of {len(comparison_df)} stock(s) need attention."
-        if mismatch_count
-        else f"All {len(comparison_df)} stock(s) match."
+        f"All {len(comparison_df)} stock(s) match."
+        if mismatches_df.empty
+        else f"{len(mismatches_df)} of {len(comparison_df)} stock(s) need attention."
     )
-    st.dataframe(
-        comparison_df,
-        width="stretch",
-        height=_dataframe_height(len(comparison_df), max_rows=12),
-        hide_index=True,
-    )
+    if not mismatches_df.empty:
+        st.dataframe(
+            mismatches_df,
+            width="stretch",
+            height=_dataframe_height(len(mismatches_df), max_rows=12),
+            hide_index=True,
+        )
 
 
 def _render_today_orders_for_breakdown() -> None:
@@ -2407,12 +2381,6 @@ if selected_main_tab == "Holdings":
         breakdown_error = st.session_state.get("kite_holdings_breakdown_error")
         if breakdown_error:
             st.warning(f"Could not load holdings breakdown from Supabase: {breakdown_error}")
-        render_breakdown_editor(
-            _holdings_breakdown_state_df(),
-            st.session_state.get(TODAY_ORDERS_STATE_KEY, []),
-            st.session_state.get("ltp_by_symbol", {}),
-            kite_holdings_df,
-        )
         if kite_holdings_df is None:
             st.info("Fetch holdings to display holdings breakdown.")
         else:
@@ -2434,30 +2402,13 @@ if selected_main_tab == "Holdings":
             if not holding_symbols:
                 st.info("No holding symbols found.")
             else:
-                selected_breakdown_symbol = st.selectbox(
-                    "Select a holding to edit/exit breakdown",
+                render_breakdown_editor(
                     holding_symbols,
-                    index=None,
-                    placeholder="Select a holding",
-                    key="holdings_breakdown_selected_symbol",
-                    format_func=lambda symbol: (
-                        symbol if symbol in kite_holding_symbols else f"{symbol} — not in Kite"
-                    ),
+                    kite_holding_symbols,
+                    kite_holdings_df,
+                    today_orders,
+                    st.session_state.get("ltp_by_symbol", {}),
                 )
-                if not selected_breakdown_symbol:
-                    pass
-                elif holdings_breakdown_state_df.empty:
-                    st.info("No holdings breakdown found in Supabase.")
-                else:
-                    selected_breakdown_df = _filter_breakdown_for_holding(
-                        holdings_breakdown_state_df,
-                        kite_holdings_df,
-                        selected_breakdown_symbol,
-                    )
-                    if selected_breakdown_df.empty:
-                        st.info(f"No breakdown found for {selected_breakdown_symbol}.")
-                    else:
-                        display_holdings_breakdown_df(selected_breakdown_df, show_exited_summary=False)
 
                 st.markdown(
                     '<div style="border-top: 2px solid #f59e0b; margin: 1rem 0;"></div>',
@@ -2482,16 +2433,6 @@ if selected_main_tab == "Holdings":
                             )
                         except Exception as exc:
                             st.error(f"Failed to save discrepancy entries: {exc}")
-
-                with st.expander("Add Breakdown Entries", expanded=False):
-                    try:
-                        saved_breakdown_symbols.extend(
-                            _render_add_holdings_breakdown_entries_form(
-                                st.session_state.get("ltp_by_symbol", {}),
-                            )
-                        )
-                    except Exception as exc:
-                        st.error(f"Failed to add holdings breakdown entries: {exc}")
 
                 if saved_breakdown_symbols:
                     unique_saved_symbols = sorted(set(saved_breakdown_symbols))

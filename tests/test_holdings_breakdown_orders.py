@@ -734,8 +734,8 @@ class SharedSaveTests(unittest.TestCase):
                 editor_df = getHldgBrk.build_breakdown_editor_rows(table.load())
                 groups = getHldgBrk.group_breakdown_rows(editor_df)
                 self.assertEqual([len(batches) for _, _, batches in groups], [1, int(with_batch)])
-                remaining = getHldgBrk.delete_breakdown_row(editor_df, str(new_summary["id"]))
-                self.assertEqual(len(remaining), len(old))
+                old_ids = [str(row["id"]) for row in table.rows[: len(old)]]
+                remaining = editor_df[editor_df["_row_id"].isin(old_ids)]
                 plan = getHldgBrk.plan_breakdown_edits(editor_df, remaining)
                 self.assertEqual(plan["errors"], [])
 
@@ -1103,7 +1103,9 @@ class BreakdownEditorTests(unittest.TestCase):
         )
         self.assertEqual(self.original["Status"].tolist(), ["", "HLDG", "Exited"])
         self.assertEqual(self.original["Trade Type"].tolist(), ["", "mtf", "CNC"])
-        self.assertEqual(getHldgBrk.collect_breakdown_row_edits(self.original, self.original), {})
+        self.assertEqual(
+            getHldgBrk.collect_breakdown_grid_edits(self.original, self.original), ({}, [], [])
+        )
         self.use(summary_row(10), batch_row(10, 100.0))
         self.save(self.edit(2, Sector="Banks"))
         self.assertEqual((self.row(2)["sector"], self.row(2).get("holding_status")), ("Banks", None))
@@ -1207,25 +1209,79 @@ class BreakdownEditorTests(unittest.TestCase):
         self.save(self.without(1, 2, 3))
         self.assertEqual([row["symbol"] for row in self.table.rows], ["SOLO"])
 
-    def test_deleting_a_summary_deletes_its_batches(self):
-        self.save(getHldgBrk.delete_breakdown_row(self.original, "1"))
+    def test_deleting_a_summary_with_its_batches(self):
+        self.save(self.without(1, 2, 3))
         self.assertEqual([row["symbol"] for row in self.table.rows], ["SOLO"])
 
     def test_deleting_one_batch_keeps_the_rest(self):
-        self.save(getHldgBrk.delete_breakdown_row(self.original, "2"))
+        self.save(self.without(2))
         self.assertEqual(self.table.summary("ABC")["total_qty"], 5)
 
-    def test_unsaved_rows_survive_saving_another_row(self):
-        edited = self.edit(2, Batch_Qty=8)
-        edited.loc[edited["_row_id"].eq("4"), "Total Qty"] = 6
-        changes = getHldgBrk.collect_breakdown_row_edits(self.original, edited)
-        self.assertEqual(changes, {"2": {"Batch Qty": 8}, "4": {"Total Qty": 6}})
+    def save_grid(self, edited):
+        """Save an edited grid as the page does."""
+        changes, inserts, deletes = getHldgBrk.collect_breakdown_grid_edits(self.original, edited)
+        plan = getHldgBrk.plan_symbol_save(
+            self.original, changes, "ABC", self.table.load(["ABC"]), inserts=inserts, deletes=deletes
+        )
+        if not plan["errors"]:
+            self.table.run(getHldgBrk.save_breakdown_edits, self.original, plan, {})
+            self.original = getHldgBrk.build_breakdown_editor_rows(self.table.load())
+        return " ".join(plan["errors"])
 
-        self.save(getHldgBrk.apply_breakdown_row_edit(self.original, "2", changes.pop("2")))
-        self.assertEqual((self.row(2)["batch_qty"], self.row(4)["total_qty"]), (8, 4))
-        self.original = getHldgBrk.build_breakdown_editor_rows(self.table.load())
-        restored = getHldgBrk.restore_breakdown_row_edits(self.original, changes)
-        self.assertEqual(getHldgBrk.collect_breakdown_row_edits(self.original, restored), changes)
+    def test_one_save_edits_adds_and_deletes_rows(self):
+        new_batch = {
+            "Symbol": "ABC", "Trade Type": "CNC", "Status": "Hldg",
+            "Date": pd.Timestamp("2026-03-01"), "Batch Qty": 4, "Batch Price": 50.0,
+        }
+        untouched = {"Symbol": "ABC", "Trade Type": "CNC", "Status": "Hldg"}
+        edited = self.edit(2, Batch_Qty=8)
+        edited = edited[edited["_row_id"].ne("3")]
+        edited = pd.concat([edited, pd.DataFrame([new_batch, untouched])], ignore_index=True)
+        self.assertEqual(self.save_grid(edited), "")
+        self.assertEqual(
+            [(row["row_type"], row.get("batch_qty")) for row in self.table.rows if row["symbol"] == "ABC"],
+            [("SUMMARY", None), ("BATCH", 8), ("BATCH", 4)],
+        )
+        self.assertEqual(self.table.summary("ABC")["total_qty"], 12)
+        self.assertEqual(self.table.summary("SOLO")["total_qty"], 4)
+
+    def test_one_invalid_row_stops_adds_and_deletes_too(self):
+        edited = self.without(3)
+        edited = pd.concat([edited, pd.DataFrame([{"Symbol": "ABC", "Batch Qty": 4}])], ignore_index=True)
+        before = [dict(row) for row in self.table.rows]
+        self.assertIn("enter a Date", self.save_grid(edited))
+        self.assertEqual(self.table.rows, before)
+
+    def test_a_new_stock_gets_its_summary(self):
+        edited = getHldgBrk.build_breakdown_editor_rows(pd.DataFrame())
+        new_batch = {
+            "Symbol": "NEW", "Date": pd.Timestamp("2026-03-01"), "Batch Qty": 4, "Batch Price": 50.0,
+        }
+        for rows in ([], self.table.rows):  # Also with an empty table.
+            with self.subTest(rows=len(rows)):
+                self.use(*rows)
+                changes, inserts, deletes = getHldgBrk.collect_breakdown_grid_edits(
+                    edited, pd.concat([edited, pd.DataFrame([new_batch])], ignore_index=True)
+                )
+                plan = getHldgBrk.plan_symbol_save(
+                    self.original, changes, "NEW", pd.DataFrame(), inserts=inserts, deletes=deletes
+                )
+                self.assertEqual(plan["errors"], [])
+                self.table.run(getHldgBrk.save_breakdown_edits, self.original, plan, {})
+                summary = self.table.summary("NEW")
+                self.assertEqual(
+                    (summary["total_qty"], summary["buy_avg"], summary["trade_type"], summary["holding_status"]),
+                    (4, 50.0, "CNC", "Hldg"),
+                )
+
+    def test_deleting_one_of_two_summaries_needs_its_batches_deleted_too(self):
+        self.use(
+            summary_row(5, trade_type="CNC"), batch_row(5, 100.0, trade_type="CNC"),
+            summary_row(3, trade_type="MTF"), batch_row(3, 100.0, trade_type="MTF"),
+        )
+        self.assertIn("still need the summary", self.errors(self.without(3)))
+        self.assertEqual(self.save_grid(self.without(3, 4)), "")
+        self.assertEqual([row["id"] for row in self.table.rows], [1, 2])
 
     def test_every_row_is_shown_once_with_exited_stocks_last(self):
         self.use(
