@@ -1075,6 +1075,27 @@ class BreakdownEditorTests(unittest.TestCase):
         self.assertEqual(self.table.summary("ABC")["total_qty"], 15)
         self.assertIsNone(self.row(2)["exit_price"])
 
+    def test_partly_sold_batch_stays_held_with_its_exit_details(self):
+        details = {"Exit_Date": pd.Timestamp("2026-03-01"), "Exit_Price": 150.0}
+        self.assertIn("whole batch is sold", self.errors(self.edit(2, Status="Hldg", Exit_Qty=10, **details)))
+        self.assertIn("use Hldg", self.errors(self.edit(2, Status="Exited", Exit_Qty=4, **details)))
+        self.save(self.edit(2, Status="Hldg", Exit_Qty=4, **details))
+        row = self.row(2)
+        self.assertEqual(
+            (row["holding_status"], row["batch_qty"], row["exit_qty"], row["exit_price"]),
+            ("Hldg", 10, 4, 150.0),
+        )
+        self.assertEqual(self.table.summary("ABC")["total_qty"], 15)
+        # A batch wrongly saved as Exited keeps its exit details when it is marked held.
+        row["holding_status"] = "Exited"
+        self.original = getHldgBrk.build_breakdown_editor_rows(self.table.load())
+        self.save(self.edit(2, Status="Hldg"))
+        self.assertEqual((self.row(2)["holding_status"], self.row(2)["exit_qty"]), ("Hldg", 4))
+        # Without a status it counts as held, with nothing to review.
+        row["holding_status"] = None
+        blanks_df = getHldgBrk.plan_breakdown_blanks(self.table.load(), pd.DataFrame()).set_index("_row_id")
+        self.assertEqual((blanks_df.loc[2, "Status"], blanks_df.loc[2, "Note"]), ("Hldg", ""))
+
     def test_status_and_trade_type_are_shown_as_stored(self):
         self.use(
             summary_row(10), batch_row(10, 100.0, trade_type="mtf", holding_status="HLDG"),
@@ -1147,7 +1168,7 @@ class BreakdownEditorTests(unittest.TestCase):
     def test_exited_status_keeps_its_meaning(self):
         self.assertIn("Exited needs an Exit Date", self.errors(self.edit(2, Status="exited")))
         self.assertIn("while it has held batches", self.errors(self.edit(1, Status="EXITED")))
-        self.assertIn("set Status to Exited", self.errors(self.edit(2, Status="Hold", Exit_Price=5.0)))
+        self.assertIn("enter an Exit Qty", self.errors(self.edit(2, Status="Hold", Exit_Price=5.0)))
         self.save(
             self.edit(2, Status="EXITED", Exit_Date=pd.Timestamp("2026-03-01"), Exit_Qty=10, Exit_Price=150.0)
         )

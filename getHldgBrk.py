@@ -390,6 +390,12 @@ def _is_exited_status(value: Any) -> bool:
     return str(value or "").strip().upper() == "EXITED"
 
 
+def _is_partial_exit(row: Any) -> bool:
+    """Check for a batch sold only in part: it stays held and keeps its exit details."""
+    exit_qty = _record_numeric_value(row.get("exit_qty"))
+    return bool(exit_qty) and exit_qty != _record_numeric_value(row.get("batch_qty"))
+
+
 def _held_status(value: Any) -> str:
     """Return the status of shares still held: the user's own text, or Hldg."""
     text = str(_json_safe_value(value) or "").strip()
@@ -1741,8 +1747,8 @@ def _breakdown_row_key(row_id: Any) -> str:
 def _missing_statuses(df: pd.DataFrame) -> pd.Series:
     """Work out the status of rows saved without one; blank where it isn't certain.
 
-    A row with shares is held, unless it also has exit details. A summary without shares is
-    exited when all of its batches are.
+    A row with shares is held, unless its exit details may mean all of them are sold. A summary
+    without shares is exited when all of its batches are.
     """
     owners = _batch_owner_ids(df)
     batch_statuses: dict[str, list[bool]] = {}
@@ -1754,12 +1760,12 @@ def _missing_statuses(df: pd.DataFrame) -> pd.Series:
     def _status(row: pd.Series) -> str:
         if str(_json_safe_value(row.get("holding_status")) or "").strip():
             return ""
+        is_summary = str(row.get("row_type") or "").upper().strip() == "SUMMARY"
         if any(
             _json_safe_value(row.get(field)) is not None
             for field in ("exit_date", "exit_qty", "exit_price")
-        ):
+        ) and (is_summary or not _is_partial_exit(row)):
             return ""
-        is_summary = str(row.get("row_type") or "").upper().strip() == "SUMMARY"
         if _int_input_value(row.get("total_qty" if is_summary else "batch_qty")) > 0:
             return HELD_STATUS
         exits = batch_statuses.get(_breakdown_row_key(row.get("id")), [])
@@ -1830,8 +1836,9 @@ def plan_breakdown_edits(
             original
             and _is_exited_status(original["holding_status"])
             and not _is_exited_status(record["holding_status"])
+            and not (record["row_type"] == "BATCH" and _is_partial_exit(record))
         ):
-            # Reopening a row also clears its exit details.
+            # Reopening a row also clears its exit details, unless part of it was sold.
             for field in ("exit_date", "exit_qty", "exit_price"):
                 record[field] = None
                 if original[field] is not None:
@@ -1878,10 +1885,15 @@ def plan_breakdown_edits(
                     elif record["exit_qty"] != record["batch_qty"]:
                         errors.append(
                             f"{label}: Exited needs Exit Qty equal to Batch Qty. "
-                            "For a partial sell, only reduce Batch Qty."
+                            "For a partial sell, use Hldg; Batch Qty is the shares still held."
                         )
-                elif any(value is not None for value in exit_values):
-                    errors.append(f"{label}: set Status to Exited, or clear the exit fields.")
+                elif any(value is not None for value in exit_values) and not _is_partial_exit(record):
+                    errors.append(
+                        f"{label}: Exit Qty equals Batch Qty, so the whole batch is sold. "
+                        "Set Status to Exited, or correct the quantities."
+                        if record["exit_qty"]
+                        else f"{label}: enter an Exit Qty, or clear the other exit fields."
+                    )
             if any(changes.get(field) is not None for field in ("total_qty", "buy_avg")):
                 errors.append(f"{label}: Total Qty and Buy Avg belong to summary rows.")
         elif any(changes.get(field) is not None for field in ("batch_qty", "batch_price")):
