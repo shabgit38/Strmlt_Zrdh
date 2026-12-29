@@ -788,6 +788,24 @@ class BreakdownEditorTests(unittest.TestCase):
         self.save(getHldgBrk.delete_breakdown_row(self.original, "2"))
         self.assertEqual(self.table.summary("ABC")["total_qty"], 5)
 
+    def test_unsaved_rows_survive_saving_another_row(self):
+        edited = self.edit(2, Batch_Qty=8)
+        edited.loc[edited["_row_id"].eq("4"), "Total Qty"] = 6
+        edited = edited[~edited["_row_id"].eq("3")]
+        new_row = {"Symbol": "XYZ", "Date": pd.Timestamp("2026-03-01"), "Batch Qty": 2, "Batch Price": 9.0}
+        edited = pd.concat([edited, pd.DataFrame([new_row])], ignore_index=True)
+        edits = getHldgBrk.collect_breakdown_row_edits(self.original, edited)
+        self.assertEqual(edits["changed"], {"2": {"Batch Qty": 8}, "4": {"Total Qty": 6}})
+        self.assertEqual(edits["deleted"], ["3"])
+
+        self.save(getHldgBrk.apply_breakdown_row_edit(self.original, "2", edits["changed"].pop("2")))
+        self.assertEqual((self.row(2)["batch_qty"], self.row(4)["total_qty"]), (8, 4))
+        self.original = getHldgBrk.build_breakdown_editor_rows(self.table.load())
+        restored = getHldgBrk.restore_breakdown_row_edits(self.original, edits)
+        self.assertEqual(getHldgBrk.collect_breakdown_row_edits(self.original, restored), edits)
+        self.save(getHldgBrk.apply_breakdown_row_edit(self.original, None, edits["added"][0]))
+        self.assertEqual(self.table.rows[-1]["total_qty"], 2)
+
     def test_new_trade_type_is_saved(self):
         self.save(self.edit(2, Trade_Type="Swing"))
         self.assertEqual(self.row(2)["trade_type"], "SWING")
