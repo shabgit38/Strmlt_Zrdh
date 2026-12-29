@@ -1075,26 +1075,77 @@ class BreakdownEditorTests(unittest.TestCase):
         self.assertEqual(self.table.summary("ABC")["total_qty"], 15)
         self.assertIsNone(self.row(2)["exit_price"])
 
-    def test_partly_sold_batch_stays_held_with_its_exit_details(self):
-        details = {"Exit_Date": pd.Timestamp("2026-03-01"), "Exit_Price": 150.0}
-        self.assertIn("whole batch is sold", self.errors(self.edit(2, Status="Hldg", Exit_Qty=10, **details)))
-        self.assertIn("use Hldg", self.errors(self.edit(2, Status="Exited", Exit_Qty=4, **details)))
-        self.save(self.edit(2, Status="Hldg", Exit_Qty=4, **details))
-        row = self.row(2)
-        self.assertEqual(
-            (row["holding_status"], row["batch_qty"], row["exit_qty"], row["exit_price"]),
-            ("Hldg", 10, 4, 150.0),
+    def save_batch(self, **values):
+        """Save edits of batch 2 as its edit form does; return the errors."""
+        plan = getHldgBrk.plan_symbol_save(
+            self.original,
+            {"2": {key.replace("_", " "): value for key, value in values.items()}},
+            "ABC",
+            self.table.load(["ABC"]),
         )
-        self.assertEqual(self.table.summary("ABC")["total_qty"], 15)
-        # A batch wrongly saved as Exited keeps its exit details when it is marked held.
-        row["holding_status"] = "Exited"
-        self.original = getHldgBrk.build_breakdown_editor_rows(self.table.load())
-        self.save(self.edit(2, Status="Hldg"))
-        self.assertEqual((self.row(2)["holding_status"], self.row(2)["exit_qty"]), ("Hldg", 4))
-        # Without a status it counts as held, with nothing to review.
-        row["holding_status"] = None
-        blanks_df = getHldgBrk.plan_breakdown_blanks(self.table.load(), pd.DataFrame()).set_index("_row_id")
-        self.assertEqual((blanks_df.loc[2, "Status"], blanks_df.loc[2, "Note"]), ("Hldg", ""))
+        if not plan["errors"]:
+            self.table.run(getHldgBrk.save_breakdown_edits, self.original, plan, {})
+            self.original = getHldgBrk.build_breakdown_editor_rows(self.table.load())
+        return " ".join(plan["errors"])
+
+    def batch_and_summary(self):
+        row, summary = self.row(2), self.table.summary("ABC")
+        return (
+            row["batch_qty"], row["exit_qty"], row["holding_status"],
+            summary["total_qty"], round(summary["buy_avg"], 2),
+        )
+
+    def test_partial_exits_lower_the_batch_and_summary(self):
+        details = {"Exit_Date": pd.Timestamp("2026-03-01"), "Exit_Price": 150.0}
+        self.assertEqual(self.save_batch(Exit_Qty=4, **details), "")
+        self.assertEqual(self.batch_and_summary(), (6, 4, "Hldg", 11, 113.64))
+        # Other edits don't count the exit again.
+        self.assertEqual(self.save_batch(Sector="Banks"), "")
+        self.assertEqual(self.batch_and_summary(), (6, 4, "Hldg", 11, 113.64))
+        # The same exit entered again is another sale.
+        self.assertEqual(self.save_batch(Exit_Qty=4, **details), "")
+        self.assertEqual(self.batch_and_summary(), (2, 4, "Hldg", 7, 121.43))
+        self.assertEqual(self.save_batch(Exit_Qty=1, **details), "")
+        self.assertEqual(self.batch_and_summary(), (1, 1, "Hldg", 6, 125.0))
+        self.assertEqual(self.save_batch(Status="Hold"), "")
+        # The last exit's details are never used for the full exit.
+        self.assertIn("Exited needs an Exit Date", self.save_batch(Status="Exited"))
+        self.assertEqual(self.save_batch(Status="Exited", Exit_Qty=1, **details), "")
+        self.assertEqual(self.batch_and_summary(), (1, 1, "Exited", 5, 130.0))
+        self.assertEqual(self.save_batch(Status="Hldg"), "")
+        self.assertEqual(self.batch_and_summary(), (1, None, "Hldg", 6, 125.0))
+
+    def test_edit_form_starts_with_blank_exit_fields_for_a_held_batch(self):
+        details = {"Exit_Date": pd.Timestamp("2026-03-01"), "Exit_Price": 150.0}
+        self.assertEqual(self.save_batch(Exit_Qty=4, **details), "")
+        row_df = self.original[self.original["_row_id"].eq("2")]
+        form_df, note = getHldgBrk._batch_edit_form(row_df)
+        self.assertTrue(form_df[["Exit Date", "Exit Qty", "Exit Price"]].isna().all(axis=None))
+        self.assertIn("Last exit: 4 @ 150.00 on 2026-03-01", note)
+        typed_df = getHldgBrk._typed_breakdown_rows(form_df)
+        self.assertEqual(getHldgBrk.collect_breakdown_grid_edits(form_df, typed_df), ({}, [], []))
+
+    def test_exit_qty_and_status_must_agree(self):
+        details = {"Exit_Date": pd.Timestamp("2026-03-01"), "Exit_Price": 150.0}
+        before = [dict(row) for row in self.table.rows]
+        for status, quantity, message in (
+            ("Hldg", 11, "can't be more than the 10"),
+            ("Hldg", 10, "Set Status to Exited"),
+            ("Exited", 4, "use Hldg"),
+            ("Exited", 11, "equal to Batch Qty"),
+            ("Hldg", -1, "whole Exit Qty"),
+            ("Hldg", 1.5, "whole Exit Qty"),
+        ):
+            with self.subTest(status=status, quantity=quantity):
+                self.assertIn(message, self.save_batch(Status=status, Exit_Qty=quantity, **details))
+        self.assertIn("needs an Exit Date", self.save_batch(Exit_Qty=4))
+        self.assertEqual(self.table.rows, before)
+
+    def test_an_exited_batch_can_be_corrected_to_a_partial_exit(self):
+        details = {"Exit_Date": pd.Timestamp("2026-03-01"), "Exit_Price": 150.0}
+        self.assertEqual(self.save_batch(Status="Exited", Exit_Qty=10, **details), "")
+        self.assertEqual(self.save_batch(Status="Hldg", Exit_Qty=5), "")
+        self.assertEqual(self.batch_and_summary(), (5, 5, "Hldg", 10, 115.0))
 
     def test_exit_details_are_checked_for_full_and_partial_exits(self):
         valid = {"Exit_Date": pd.Timestamp("2026-03-01"), "Exit_Price": 150.0}

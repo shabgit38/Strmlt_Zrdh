@@ -1603,7 +1603,11 @@ def plan_breakdown_edits(
             original
             and _is_exited_status(original["holding_status"])
             and not _is_exited_status(record["holding_status"])
-            and not (record["row_type"] == "BATCH" and _is_partial_exit(record))
+            and not (
+                record["row_type"] == "BATCH"
+                and record["exit_qty"]
+                and record["exit_qty"] != original["batch_qty"]
+            )
         ):
             # Reopening a row also clears its exit details, unless part of it was sold.
             for field in ("exit_date", "exit_qty", "exit_price"):
@@ -1666,19 +1670,13 @@ def plan_breakdown_edits(
                     elif record["exit_qty"] != record["batch_qty"]:
                         errors.append(
                             f"{label}: Exited needs Exit Qty equal to Batch Qty. "
-                            "For a partial sell, use Hldg; Batch Qty is the shares still held."
+                            "For a partial exit, use Hldg."
                         )
-                elif any(value is not None for value in exit_values):
-                    if None in exit_values:
-                        errors.append(
-                            f"{label}: a partial exit needs an Exit Date, Exit Qty and Exit Price. "
-                            "Enter all three, or clear them."
-                        )
-                    elif record["exit_qty"] == record["batch_qty"]:
-                        errors.append(
-                            f"{label}: Exit Qty equals Batch Qty, so the whole batch is sold. "
-                            "Set Status to Exited, or correct the quantities."
-                        )
+                elif None in exit_values and any(value is not None for value in exit_values):
+                    errors.append(
+                        f"{label}: a partial exit needs an Exit Date, Exit Qty and Exit Price. "
+                        "Enter all three, or clear them."
+                    )
             if any(changes.get(field) is not None for field in ("total_qty", "buy_avg")):
                 errors.append(f"{label}: Total Qty and Buy Avg belong to summary rows.")
         elif any(changes.get(field) is not None for field in ("batch_qty", "batch_price")):
@@ -2155,6 +2153,51 @@ def _save_breakdown_changes(
     )
 
 
+def _apply_batch_exit(
+    before: Any, values: dict[str, Any]
+) -> tuple[dict[str, Any], list[str]]:
+    """Turn exit details entered on a batch into a sale; return its new values and any errors.
+
+    A partial exit lowers Batch Qty to the shares still held and keeps the exit details as the
+    batch's last exit. A full exit is Exited, with Exit Qty equal to Batch Qty. before is the saved
+    row, or None for a new batch.
+    """
+    fields = ("Exit Date", "Exit Qty", "Exit Price")
+    values = dict(values)
+    after = {**({} if before is None else before), **values}
+    is_exited = _is_exited_status(after.get("Status"))
+    was_exited = before is not None and _is_exited_status(before["Status"])
+    is_entered = any(pd.notna(values.get(field)) for field in fields)
+    if not was_exited and (is_entered or is_exited):
+        # The details of an earlier exit don't belong to this one.
+        for field in fields:
+            after[field] = values[field] = values.get(field)
+    quantity = _record_numeric_value(after.get("Batch Qty"))
+    exit_qty = _record_numeric_value(after.get("Exit Qty"))
+    if (
+        is_exited
+        or not (is_entered or was_exited)
+        or not quantity
+        or not exit_qty
+        or any(pd.isna(after.get(field)) for field in fields)
+    ):
+        return values, []  # Not a partial exit, or incomplete, which is reported later.
+    if was_exited and not is_entered and exit_qty == quantity:
+        return values, []  # A full exit is undone.
+    trade_date = pd.to_datetime(after.get("Date"))
+    label = f"{after.get('Symbol')} ({'no date' if pd.isna(trade_date) else trade_date.date()})"
+    if exit_qty > quantity:
+        return values, [f"{label}: Exit Qty can't be more than the {quantity:g} share(s) in this batch."]
+    if exit_qty == quantity:
+        return values, [
+            f"{label}: Exit Qty equals Batch Qty, so the whole batch is sold. Set Status to Exited."
+        ]
+    if exit_qty > 0 and exit_qty == int(exit_qty):
+        values["Batch Qty"] = quantity - exit_qty
+        values["Status"] = _held_status(after.get("Status"))
+    return values, []
+
+
 def plan_symbol_save(
     original_df: pd.DataFrame,
     changes: dict[str, dict[str, Any]],
@@ -2170,14 +2213,22 @@ def plan_symbol_save(
     saved.
     """
     edited_df = original_df
-    row_types = original_df.set_index(BREAKDOWN_EDITOR_ID_COLUMN)["Row Type"]
+    rows = {row[BREAKDOWN_EDITOR_ID_COLUMN]: row for _, row in original_df.iterrows()}
+    exit_errors: list[str] = []
     # Renaming a summary renames its batches, so a batch's own edits go last.
-    for row_id in sorted(changes, key=lambda row_id: row_types[row_id] != "SUMMARY"):
-        edited_df = apply_breakdown_row_edit(edited_df, row_id, changes[row_id])
+    for row_id in sorted(changes, key=lambda row_id: rows[row_id]["Row Type"] != "SUMMARY"):
+        values = changes[row_id]
+        if rows[row_id]["Row Type"] == "BATCH":
+            values, errors = _apply_batch_exit(rows[row_id], values)
+            exit_errors += errors
+        edited_df = apply_breakdown_row_edit(edited_df, row_id, values)
     edited_df = edited_df[~edited_df[BREAKDOWN_EDITOR_ID_COLUMN].isin(deletes or [])]
     for values in inserts or []:
+        values, errors = _apply_batch_exit(None, values)
+        exit_errors += errors
         edited_df = apply_breakdown_row_edit(edited_df, None, values)
     plan = plan_breakdown_edits(original_df, edited_df, today_order_ids)
+    plan["errors"] = list(dict.fromkeys([*exit_errors, *plan["errors"]]))
     if not symbol_df.empty and not _summary_matches_batches(symbol_df):
         plan["recalculate"].add(symbol)
         plan["symbols"].add(symbol)
@@ -2264,8 +2315,31 @@ def _new_breakdown_batch(symbol: str, sector: Any, isin: Any, trade_type: str) -
     return _typed_breakdown_rows(pd.DataFrame([values], columns=columns))
 
 
+def _batch_edit_form(row_df: pd.DataFrame) -> tuple[pd.DataFrame, str]:
+    """Return a batch's row to edit and a note; a held batch gets blank fields for its next exit."""
+    row = row_df.iloc[0]
+    if _is_exited_status(row["Status"]):
+        return row_df, "To undo the exit, set Status to Hldg."
+    note = (
+        "To exit, enter Exit Date, Exit Qty and Exit Price. All shares: set Status to Exited. "
+        "Some shares: keep Hldg, and Batch Qty is lowered when you save. "
+        "Today's Kite sells are saved by Fetch Holdings, so don't enter them here too."
+    )
+    if pd.notna(row["Exit Qty"]):
+        price = "" if pd.isna(row["Exit Price"]) else f" @ {row['Exit Price']:.2f}"
+        day = "" if pd.isna(row["Exit Date"]) else f" on {row['Exit Date'].date()}"
+        note = f"Last exit: {row['Exit Qty']:g}{price}{day}. {note}"
+    blank = {"Exit Date": pd.NaT, "Exit Qty": float("nan"), "Exit Price": float("nan")}
+    return row_df.assign(**blank), note
+
+
 def _render_breakdown_row_form(
-    row_df: pd.DataFrame, title: str, *, locked: tuple[str, ...] = (), can_cancel: bool = True
+    row_df: pd.DataFrame,
+    title: str,
+    *,
+    locked: list[str] | None = None,
+    note: str = "",
+    can_cancel: bool = True,
 ) -> pd.DataFrame | None:
     """Edit all fields of one row; return the edited row once Save is clicked."""
     row_id = row_df.iloc[0][BREAKDOWN_EDITOR_ID_COLUMN] or "new"
@@ -2282,13 +2356,14 @@ def _render_breakdown_row_form(
             hide_index=True,
             num_rows="fixed",
             column_order=[
-                column
-                for column in columns
-                if column not in {*BREAKDOWN_EDITOR_CALCULATED_COLUMNS, *locked}
+                column for column in columns if column not in BREAKDOWN_EDITOR_CALCULATED_COLUMNS
             ],
+            disabled=locked or [],
             column_config=_breakdown_column_config(),
             key=f"breakdown_row_grid_{row_id}_{signature}",
         )
+        if note:
+            st.caption(note)
         with st.container(horizontal=True, gap="small"):
             submitted = st.form_submit_button("Save", type="primary", icon=":material/save:")
             if can_cancel:
@@ -2433,12 +2508,28 @@ def render_breakdown_editor(
                 if not is_summary:
                     batch_date = row_df.iloc[0]["Date"]
                     row_name = f"batch of {'no date' if pd.isna(batch_date) else batch_date.date()}"
-                if mode == "edit":
+                if mode == "edit" and is_summary:
                     _edit_row(
                         row_df,
                         f"Edit {group_symbol} {row_name}",
                         # These are calculated from the batches when there are any.
-                        locked=("Total Qty", "Buy Avg") if is_summary and len(batches_df) else (),
+                        locked=["Total Qty", "Buy Avg"] if len(batches_df) else [],
+                    )
+                elif mode == "edit":
+                    form_df, note = _batch_edit_form(row_df)
+                    _edit_row(
+                        form_df,
+                        f"Edit {group_symbol} {row_name}",
+                        # A missing quantity or price can still be filled in.
+                        locked=[
+                            column
+                            for column, is_set in (
+                                ("Batch Qty", row_df.iloc[0]["Batch Qty"] > 0),
+                                ("Batch Price", row_df.iloc[0]["Batch Price"] >= 0),
+                            )
+                            if is_set
+                        ],
+                        note=note,
                     )
                 elif mode == "add":
                     _edit_row(
