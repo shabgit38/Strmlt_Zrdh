@@ -1,9 +1,9 @@
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pandas as pd
-from kiteconnect.exceptions import PermissionException, TokenException
+from kiteconnect.exceptions import InputException, PermissionException, TokenException
 
 import holdings_market_data
 import kite_analytics
@@ -33,6 +33,51 @@ class KitePlanCompatibilityTests(unittest.TestCase):
 
         self.assertEqual(session_state, {})
         query_params.clear.assert_called_once()
+
+    def _run_historical_check(self, error, *, free_key="free"):
+        secrets = {"ZERODHA_API_KEY_FREE": free_key, "ZERODHA_API_SECRET_FREE": free_key}
+        session_state = {"access_token": "tok"}
+        kite = Mock()
+        kite.historical_data.side_effect = error
+        with (
+            patch.object(kite_auth, "st") as fake_st,
+            patch.object(kite_auth, "get_secret_value", side_effect=lambda name: secrets.get(name, "")),
+        ):
+            fake_st.session_state = session_state
+            result = kite_auth.check_historical_access(kite)
+        self.assertEqual(kite.historical_data.call_count, 1)
+        return result, session_state, fake_st
+
+    def test_historical_check_success_keeps_paid_key(self):
+        result, state, _ = self._run_historical_check(None)
+        self.assertTrue(result)
+        self.assertEqual(state, {"access_token": "tok"})
+
+    def test_historical_check_permission_error_keeps_paid_login(self):
+        result, state, fake_st = self._run_historical_check(PermissionException("Insufficient permission"))
+        self.assertFalse(result)
+        self.assertEqual(state["access_token"], "tok")
+        self.assertFalse(state[kite_auth.KITE_HISTORICAL_DATA_AVAILABLE_KEY])
+        self.assertNotIn(kite_auth.KITE_USE_FREE_KEY_STATE_KEY, state)
+        fake_st.rerun.assert_not_called()
+
+    def test_historical_check_rejected_key_switches_to_free(self):
+        _, state, fake_st = self._run_historical_check(InputException("Invalid `api_key`."))
+        self.assertEqual(state, {kite_auth.KITE_USE_FREE_KEY_STATE_KEY: True})
+        fake_st.rerun.assert_called_once()
+
+    def test_historical_check_expired_session_stays_on_paid_key(self):
+        _, state, fake_st = self._run_historical_check(
+            TokenException("Incorrect `api_key` or `access_token`.")
+        )
+        self.assertEqual(state, {})
+        fake_st.rerun.assert_called_once()
+
+    def test_historical_check_network_error_changes_nothing(self):
+        result, state, fake_st = self._run_historical_check(RuntimeError("Network timeout"))
+        self.assertFalse(result)
+        self.assertEqual(state, {"access_token": "tok"})
+        fake_st.warning.assert_called_once()
 
     def test_fetch_live_ltp_fails_once_and_skips_repeat_calls(self):
         session_state = {}

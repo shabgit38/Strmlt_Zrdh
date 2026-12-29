@@ -1,6 +1,8 @@
 import logging
 import os
+from datetime import datetime, timedelta
 from html import escape
+from urllib.parse import quote
 
 import streamlit as st
 from kiteconnect import KiteConnect
@@ -22,6 +24,10 @@ logger = logging.getLogger(__name__)
 
 KITE_MARKET_DATA_AVAILABLE_KEY = "kite_market_data_available"
 KITE_HISTORICAL_DATA_AVAILABLE_KEY = "kite_historical_data_available"
+KITE_USE_FREE_KEY_STATE_KEY = "kite_use_free_key"
+# Marks the free-key login redirect; Kite returns to a new Streamlit session with empty state.
+KITE_PLAN_QUERY_PARAM = "kite_plan"
+NIFTY_50_INSTRUMENT_TOKEN = 256265
 PAID_MARKET_DATA_MESSAGE = (
     "Live market quotes (LTP/Quote) require the paid Kite Connect plan."
 )
@@ -71,6 +77,18 @@ def is_permission_error(exc: Exception) -> bool:
     return "insufficient permission" in message or "not permitted" in message
 
 
+def is_api_key_error(exc: Exception) -> bool:
+    """Detect a rejected API key/secret or plan, as opposed to an expired session."""
+    if is_permission_error(exc):
+        return True
+
+    message = str(exc).lower()
+    # Kite reports ordinary session expiry as "Incorrect `api_key` or `access_token`".
+    if "access_token" in message:
+        return False
+    return any(marker in message for marker in ("api_key", "api key", "checksum"))
+
+
 def get_configured_kite_plan() -> str:
     """Return 'free', 'paid', or 'auto' from KITE_API_PLAN secret/env."""
     try:
@@ -83,16 +101,39 @@ def get_configured_kite_plan() -> str:
     return "auto"
 
 
+def has_free_key() -> bool:
+    """Return True when both free-plan credentials are configured."""
+    return bool(
+        get_secret_value("ZERODHA_API_KEY_FREE") and get_secret_value("ZERODHA_API_SECRET_FREE")
+    )
+
+
+def is_free_plan_active() -> bool:
+    """Return True when configured as free or after this session switched to the free key."""
+    return get_configured_kite_plan() == "free" or bool(
+        st.session_state.get(KITE_USE_FREE_KEY_STATE_KEY)
+    )
+
+
+def switch_to_free_key() -> bool:
+    """Drop the paid session and use the free key; return False when that is not possible."""
+    if is_free_plan_active() or not has_free_key():
+        return False
+    clear_auth_state()
+    st.session_state[KITE_USE_FREE_KEY_STATE_KEY] = True
+    return True
+
+
 def is_market_data_available() -> bool:
-    """Return False when configured as free or after a quote/LTP permission error in this session."""
-    if get_configured_kite_plan() == "free":
+    """Return False on the free plan or after a quote/LTP permission error in this session."""
+    if is_free_plan_active():
         return False
     return bool(st.session_state.get(KITE_MARKET_DATA_AVAILABLE_KEY, True))
 
 
 def is_historical_data_available() -> bool:
-    """Return False when configured as free or after a historical-data permission error in this session."""
-    if get_configured_kite_plan() == "free":
+    """Return False on the free plan or after a historical-data permission error in this session."""
+    if is_free_plan_active():
         return False
     return bool(st.session_state.get(KITE_HISTORICAL_DATA_AVAILABLE_KEY, True))
 
@@ -115,10 +156,48 @@ def clear_auth_state() -> None:
     st.query_params.clear()
 
 
+def check_historical_access(kite: KiteConnect) -> bool:
+    """Make one small candle request and return True when historical data is usable."""
+    if not is_historical_data_available():
+        return False
+    now = datetime.now()
+    try:
+        kite.historical_data(NIFTY_50_INSTRUMENT_TOKEN, now - timedelta(days=7), now, "day")
+    except Exception as exc:
+        if is_permission_error(exc):
+            # The paid login still works for holdings, so no second login is needed.
+            mark_historical_data_unavailable()
+        elif is_api_key_error(exc) and switch_to_free_key():
+            st.rerun()
+        elif is_token_error(exc):
+            clear_auth_state()
+            st.rerun()
+        else:
+            logger.warning("Historical data check failed: %s", exc)
+            st.warning(f"Could not check historical data access: {exc}")
+        return False
+    return True
+
+
+def _free_login_url(api_key: str) -> str:
+    redirect_params = quote(f"{KITE_PLAN_QUERY_PARAM}=free", safe="")
+    return f"{KiteConnect(api_key=api_key).login_url()}&redirect_params={redirect_params}"
+
+
 def bootstrap_kite_app(page_title: str) -> tuple[KiteConnect, str, str]:
     """Render the common Kite auth flow and return an authenticated client."""
-    api_key = get_secret_value("ZERODHA_API_KEY")
-    api_secret = get_secret_value("ZERODHA_API_SECRET")
+    free_key_configured = has_free_key()
+    if (
+        "access_token" not in st.session_state
+        and free_key_configured
+        and get_query_param_value(KITE_PLAN_QUERY_PARAM) == "free"
+    ):
+        st.session_state[KITE_USE_FREE_KEY_STATE_KEY] = True
+
+    use_free_key = free_key_configured and is_free_plan_active()
+    key_suffix = "_FREE" if use_free_key else ""
+    api_key = get_secret_value(f"ZERODHA_API_KEY{key_suffix}")
+    api_secret = get_secret_value(f"ZERODHA_API_SECRET{key_suffix}")
 
     #st.title(page_title)
 
@@ -135,9 +214,19 @@ def bootstrap_kite_app(page_title: str) -> tuple[KiteConnect, str, str]:
         request_token = get_query_param_value("request_token")
 
         if not request_token:
-            login_url = kite.login_url()
+            login_url = _free_login_url(api_key) if use_free_key else kite.login_url()
             #print(f"Login URL: {login_url}")
-            st.info("Please login to Zerodha to continue.")
+            if use_free_key:
+                st.info("Please login with the free Kite key to load holdings without historical data.")
+            else:
+                st.info("Please login to Zerodha to continue.")
+            free_link_html = ""
+            if free_key_configured and not use_free_key:
+                free_login_url = _free_login_url(get_secret_value("ZERODHA_API_KEY_FREE"))
+                free_link_html = (
+                    f'<a href="{escape(free_login_url, quote=True)}" target="_self" '
+                    'style="margin-left: 1rem; font-size: 0.875rem;">Use free key</a>'
+                )
             st.markdown(
                 f"""
                 <a href="{escape(login_url, quote=True)}" target="_self" style="
@@ -151,7 +240,7 @@ def bootstrap_kite_app(page_title: str) -> tuple[KiteConnect, str, str]:
                     color: white;
                     font-weight: 600;
                     text-decoration: none;
-                ">Login to Kite</a>
+                ">Login to Kite</a>{free_link_html}
                 """,
                 unsafe_allow_html=True,
             )
@@ -164,6 +253,8 @@ def bootstrap_kite_app(page_title: str) -> tuple[KiteConnect, str, str]:
             st.rerun()
         except Exception as exc:
             logger.exception("Authentication failed while exchanging request_token")
+            if is_api_key_error(exc) and switch_to_free_key():
+                st.rerun()
             if is_token_error(exc):
                 clear_auth_state()
                 st.error("Your Kite login session expired or is invalid. Please login again.")

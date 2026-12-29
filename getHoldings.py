@@ -26,6 +26,7 @@ from kite_auth import (
     PAID_HISTORICAL_DATA_MESSAGE,
     PAID_MARKET_DATA_MESSAGE,
     bootstrap_kite_app,
+    check_historical_access,
     clear_auth_state,
     get_secret_value,
     is_historical_data_available,
@@ -2090,7 +2091,11 @@ if st.session_state.get("main_navigation") in {
 }:
     st.session_state["main_navigation"] = "Upload"
 if st.session_state.get("main_navigation") not in MAIN_NAV_OPTIONS:
-    st.session_state["main_navigation"] = "Holdings"
+    # First run of the session: open Historic Data only when the Kite plan supports it.
+    startup_kite, _, _ = bootstrap_kite_app("Zerodha Holdings")
+    st.session_state["main_navigation"] = (
+        "Historic Data" if check_historical_access(startup_kite) else "Holdings"
+    )
 
 st.sidebar.markdown("**Navigation**")
 for main_nav_label in MAIN_NAV_OPTIONS:
