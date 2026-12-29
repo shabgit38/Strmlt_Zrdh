@@ -71,6 +71,7 @@ from getHldgBrk import (
     enrich_holdings_breakdown_with_ltp,
     load_exited_holdings_breakdown_from_supabase,
     order_breakdown_status,
+    render_breakdown_blanks,
     render_breakdown_editor,
     upsert_holdings_breakdown_in_supabase,
     update_holdings_breakdown_from_orders,
@@ -2201,7 +2202,11 @@ if selected_main_tab == "Upload":
 
                     #print("holdings breakdown after cleaning:\n", holdings_breakdown_df.head())
 
-                    upsert_holdings_breakdown_in_supabase(holdings_breakdown_df, upload_columns)
+                    upload_notices = upsert_holdings_breakdown_in_supabase(
+                        holdings_breakdown_df, upload_columns
+                    )
+                for upload_notice in upload_notices:
+                    st.warning(upload_notice)
                 if "symbol" in holdings_breakdown_df.columns:
                     affected_symbols_to_refresh.extend(
                         holdings_breakdown_df["symbol"].dropna().astype(str).str.upper().str.strip().unique().tolist()
@@ -2408,6 +2413,7 @@ if selected_main_tab == "Holdings":
             st.session_state.get(TODAY_ORDERS_STATE_KEY, []),
             st.session_state.get("ltp_by_symbol", {}),
         )
+        render_breakdown_blanks(_holdings_breakdown_state_df(), kite_holdings_df)
         if kite_holdings_df is None:
             st.info("Fetch holdings to display holdings breakdown.")
         else:

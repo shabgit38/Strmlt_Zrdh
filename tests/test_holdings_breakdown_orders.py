@@ -159,9 +159,9 @@ class HoldingsBreakdownOrderTests(unittest.TestCase):
         self.assertEqual(active_df["id"].tolist(), [10, 11])
 
     def test_full_batch_exit_marks_summary_exited(self):
-        summary = pd.Series({"id": 10, "symbol": "ABC", "ltp": 12.5})
         holdings_df = pd.DataFrame(
             [
+                {"id": 10, "row_type": "SUMMARY", "symbol": "ABC", "ltp": 12.5},
                 {
                     "row_type": "BATCH",
                     "symbol": "ABC",
@@ -174,21 +174,19 @@ class HoldingsBreakdownOrderTests(unittest.TestCase):
         )
 
         with (
-            patch.object(getHldgBrk, "load_holdings_breakdown_from_supabase", return_value=holdings_df),
+            patch.object(getHldgBrk, "load_holdings_breakdown_for_symbols", return_value=holdings_df),
             patch.object(getHldgBrk, "update_holdings_breakdown_row") as update_row,
         ):
-            getHldgBrk._recalculate_summary_from_supabase_batches(summary, {})
+            getHldgBrk._recalculate_or_create_holdings_summary("ABC", {})
 
         record = update_row.call_args.args[1]
         self.assertEqual(record["total_qty"], 0)
         self.assertEqual(record["holding_status"], "Exited")
 
     def test_partial_batch_exit_clears_summary_exited_status(self):
-        summary = pd.Series(
-            {"id": 10, "symbol": "ABC", "ltp": 12.5, "holding_status": "Exited"}
-        )
         holdings_df = pd.DataFrame(
             [
+                {"id": 10, "row_type": "SUMMARY", "symbol": "ABC", "ltp": 12.5, "holding_status": "Exited"},
                 {
                     "row_type": "BATCH",
                     "symbol": "ABC",
@@ -207,14 +205,14 @@ class HoldingsBreakdownOrderTests(unittest.TestCase):
         )
 
         with (
-            patch.object(getHldgBrk, "load_holdings_breakdown_from_supabase", return_value=holdings_df),
+            patch.object(getHldgBrk, "load_holdings_breakdown_for_symbols", return_value=holdings_df),
             patch.object(getHldgBrk, "update_holdings_breakdown_row") as update_row,
         ):
-            getHldgBrk._recalculate_summary_from_supabase_batches(summary, {})
+            getHldgBrk._recalculate_or_create_holdings_summary("ABC", {})
 
         record = update_row.call_args.args[1]
         self.assertEqual(record["total_qty"], 3)
-        self.assertIsNone(record["holding_status"])
+        self.assertEqual(record["holding_status"], "Hldg")
 
     def test_sell_order_suggestion_uses_event_trade_date_for_exit(self):
         today = date.today()
@@ -262,8 +260,8 @@ class HoldingsBreakdownOrderTests(unittest.TestCase):
                 "load_holdings_breakdown_for_symbols",
                 return_value=symbol_df,
             ),
-            patch.object(getHldgBrk, "_apply_batch_exit") as apply_batch_exit,
-            patch.object(getHldgBrk, "_recalculate_or_create_holdings_summary"),
+            patch.object(getHldgBrk, "_batch_after_exit") as apply_batch_exit,
+            patch.object(getHldgBrk, "write_breakdown_rows"),
             patch.object(getHldgBrk, "sync_exited_holdings_index"),
         ):
             affected_symbols = getHldgBrk._save_holdings_breakdown_entries(
@@ -394,7 +392,7 @@ class HoldingsBreakdownOrderTests(unittest.TestCase):
         self.assertFalse(by_symbol["BUYME"]["Exit?"])
         self.assertEqual(by_symbol["MTFONLY"]["Qty"], 5)
         self.assertEqual(by_symbol["MTFONLY"]["Price"], 300.0)
-        self.assertTrue(by_symbol["MTFONLY"]["MTF?"])
+        self.assertEqual(by_symbol["MTFONLY"]["Trade Type"], "MTF")
         self.assertEqual(by_symbol["SELLME"]["Exit Qty"], 4)
         self.assertTrue(by_symbol["SELLME"]["Exit?"])
 
@@ -407,8 +405,22 @@ class FakeBreakdownTable:
         self.writes = 0
 
     def load(self, symbols=None):
+        # Supabase returns every column, even when all of its values are blank.
+        columns = list(dict.fromkeys(column for row in self.rows for column in row))
         return pd.DataFrame(
-            [row for row in self.rows if symbols is None or row["symbol"] in symbols]
+            [row for row in self.rows if symbols is None or row["symbol"] in symbols], columns=columns
+        )
+
+    def update_many(self, row_ids, record):
+        for row_id in row_ids:
+            self.update(row_id, record)
+
+    def upload(self, *rows):
+        df = getHldgBrk.clean_holdings_breakdown_for_supabase(pd.DataFrame(rows))
+        return self.run(
+            getHldgBrk.upsert_holdings_breakdown_in_supabase,
+            df,
+            getHldgBrk._mapped_holdings_upload_columns(pd.DataFrame(rows)),
         )
 
     def insert(self, record):
@@ -432,6 +444,7 @@ class FakeBreakdownTable:
             patch.object(getHldgBrk, "load_holdings_breakdown_for_symbols", self.load),
             patch.object(getHldgBrk, "insert_holdings_breakdown_row", self.insert),
             patch.object(getHldgBrk, "update_holdings_breakdown_row", self.update),
+            patch.object(getHldgBrk, "update_holdings_breakdown_rows", self.update_many),
             patch.object(getHldgBrk, "delete_holdings_breakdown_row", self.delete),
             patch.object(getHldgBrk, "sync_exited_holdings_index", return_value=0),
         ):
@@ -523,11 +536,7 @@ class TodayOrderSyncTests(unittest.TestCase):
             with self.subTest(side):
                 table = FakeBreakdownTable([summary_row(10), batch_row(10, 100.0)])
                 orders = [make_order("o1", side, 4, 110.0)]
-                target = (
-                    "_recalculate_or_create_holdings_summary"
-                    if side == "SELL"
-                    else "_recalculate_summary_from_supabase_batches"
-                )
+                target = "_recalculate_or_create_holdings_summary"
                 with patch.object(getHldgBrk, target, side_effect=RuntimeError("offline")):
                     _, notices = table.sync(orders)
                 self.assertIn("offline", notices[0])
@@ -568,7 +577,7 @@ class TodayOrderSyncTests(unittest.TestCase):
         table = FakeBreakdownTable([summary_row(3), batch_row(3, 100.0)])
         affected, notices = table.sync([make_order("o1", "SELL", 5, 120.0)])
         self.assertEqual(affected, [])
-        self.assertIn("3 of the 5", notices[0])
+        self.assertIn("3 of the 5 CNC", notices[0])
         self.assertEqual(table.writes, 0)
 
     def test_mtf_summary_totals_every_batch(self):
@@ -588,6 +597,240 @@ class TodayOrderSyncTests(unittest.TestCase):
         self.assertEqual(affected, [])
         self.assertIn("no batches", notices[0])
         self.assertEqual(table.summary("ABC")["total_qty"], 10)
+
+
+def exited(quantity, exit_date="2026-02-01", **extra):
+    return {"holding_status": "Exited", "exit_qty": quantity, "exit_price": 120.0, "exit_date": exit_date, **extra}
+
+
+def held_rows(table):
+    return [row for row in table.rows if row.get("holding_status") != "Exited"]
+
+
+class SharedSaveTests(unittest.TestCase):
+    def summaries(self, table):
+        return [
+            (row.get("trade_type"), row["total_qty"], row["buy_avg"], row.get("holding_status"))
+            for row in table.rows
+            if row["row_type"] == "SUMMARY"
+        ]
+
+    def edit(self, table, row_id, **values):
+        original = getHldgBrk.build_breakdown_editor_rows(table.load())
+        edited = original.copy()
+        for column, value in values.items():
+            edited.loc[edited["_row_id"].eq(str(row_id)), column.replace("_", " ")] = value
+        plan = getHldgBrk.plan_breakdown_edits(original, edited)
+        if not plan["errors"]:
+            table.update = lambda key, record, rows=table: next(
+                row for row in rows.rows if row["id"] == int(key)
+            ).update(record)
+            table.run(getHldgBrk.save_breakdown_edits, original, plan, {})
+        return plan["errors"]
+
+    def test_each_trade_type_exits_on_its_own(self):
+        table = FakeBreakdownTable([])
+        orders = [make_order("o1", "BUY", 5, 100.0), make_order("o2", "BUY", 5, 110.0, product="MTF")]
+        table.sync(orders)
+        orders.append(make_order("o3", "SELL", 5, 120.0, product="MTF"))
+        self.assertEqual(table.sync(orders), (["ABC"], []))
+        self.assertEqual(self.summaries(table), [("CNC", 5, 100.0, "Hldg"), ("MTF", 0, 0.0, "Exited")])
+        orders.append(make_order("o4", "BUY", 2, 130.0, product="MTF"))
+        table.sync(orders)
+        self.assertEqual(self.summaries(table)[1:], [("MTF", 0, 0.0, "Exited"), ("MTF", 2, 130.0, "Hldg")])
+        writes = table.writes
+        self.assertEqual(table.sync(orders), ([], []))
+        self.assertEqual(table.writes, writes)
+
+    def test_changing_a_batch_trade_type_moves_it_between_summaries(self):
+        table = FakeBreakdownTable(
+            [summary_row(5, trade_type="CNC"), batch_row(3, 100.0, trade_type="CNC"), batch_row(2, 100.0, trade_type="CNC")]
+        )
+        self.assertEqual(self.edit(table, 2, Trade_Type="MTF"), [])
+        self.assertEqual(self.summaries(table), [("CNC", 2, 100.0, "Hldg"), ("MTF", 3, 100.0, "Hldg")])
+        # The CNC summary has no batches left, so the MTF one takes over.
+        self.assertEqual(self.edit(table, 3, Trade_Type="MTF"), [])
+        self.assertEqual(self.summaries(table), [("MTF", 5, 100.0, "Hldg")])
+        # A stock with one summary keeps that row.
+        for row_id in (2, 3):
+            self.assertEqual(self.edit(table, row_id, Trade_Type="CNC"), [])
+        self.assertEqual(self.summaries(table), [("CNC", 5, 100.0, "Hldg")])
+
+    def test_undoing_an_exit_reopens_its_summary(self):
+        table = FakeBreakdownTable(
+            [
+                summary_row(5, trade_type="CNC"), batch_row(5, 100.0, trade_type="CNC"),
+                summary_row(0, trade_type="MTF", **exited(4)), batch_row(4, 90.0, trade_type="MTF", **exited(4)),
+            ]
+        )
+        self.assertEqual(self.edit(table, 4, Status=None), [])
+        self.assertEqual(self.summaries(table), [("CNC", 5, 100.0, "Hldg"), ("MTF", 4, 90.0, "Hldg")])
+
+    def test_old_combined_summaries_are_split(self):
+        for trade_type in ("CNC + MTF", "CNC", "MTF", None):
+            with self.subTest(trade_type):
+                table = FakeBreakdownTable(
+                    [
+                        summary_row(9, trade_type=trade_type),
+                        batch_row(5, 100.0, trade_type="CNC"),
+                        batch_row(1, 0.0, trade_type="BONUS"),
+                        batch_row(3, 90.0, trade_type="MTF"),
+                    ]
+                )
+                self.assertEqual(getHldgBrk.plan_summary_splits(table.load())["Symbol"].tolist(), ["ABC"])
+                table.run(getHldgBrk.write_breakdown_rows, {}, recalculate={"ABC"})
+                self.assertEqual(
+                    [row[:2] for row in sorted(self.summaries(table))], [("CNC", 6), ("MTF", 3)]
+                )
+                self.assertTrue(getHldgBrk.plan_summary_splits(table.load()).empty)
+                self.assertTrue(getHldgBrk._summary_matches_batches(table.load()))
+                groups = getHldgBrk.group_breakdown_rows(getHldgBrk.build_breakdown_editor_rows(table.load()))
+                self.assertEqual(sorted(len(batches) for _, _, batches in groups), [1, 2])
+                comparison = getHldgBrk.build_holdings_comparison(
+                    pd.DataFrame([{"tradingsymbol": "ABC", "quantity": 6, "mtf": {"quantity": 3}}]), table.load()
+                )
+                self.assertEqual(comparison.loc[0, "Status"], "Matches")
+
+    def test_other_trade_type_does_not_touch_a_summary_without_batches(self):
+        table = FakeBreakdownTable([summary_row(10, trade_type="MTF")])
+        self.assertEqual(table.sync([make_order("o1", "BUY", 5, 90.0)]), (["ABC"], []))
+        self.assertEqual(self.summaries(table), [("MTF", 10, 100.0, None), ("CNC", 5, 90.0, "Hldg")])
+
+    def test_new_rows_get_a_trade_type_and_status(self):
+        table = FakeBreakdownTable([])
+        table.sync([make_order("o1", "BUY", 5, 100.0)])
+        self.assertEqual({(row["trade_type"], row["holding_status"]) for row in table.rows}, {("CNC", "Hldg")})
+        table.sync([make_order("o1", "BUY", 5, 100.0), make_order("o2", "BUY", 5, 110.0, product="MTF")])
+        self.assertEqual([row["trade_type"] for row in table.rows if row["row_type"] == "BATCH"], ["CNC", "MTF"])
+        self.assertEqual(self.summaries(table), [("CNC", 5, 100.0, "Hldg"), ("MTF", 5, 110.0, "Hldg")])
+
+    def test_sells_only_use_batches_of_the_same_trade_type(self):
+        table = FakeBreakdownTable(
+            [summary_row(10), batch_row(5, 90.0, trade_type="CNC"), batch_row(5, 100.0, "2026-02-01", trade_type="MTF")]
+        )
+        table.sync([make_order("o1", "SELL", 3, 120.0, product="MTF")])
+        self.assertEqual([row["batch_qty"] for row in table.rows[1:3]], [5, 2])
+        writes = table.writes
+        _, notices = table.sync([make_order("o2", "SELL", 3, 120.0, product="MTF")])
+        self.assertIn("2 of the 3 MTF", notices[0])
+        self.assertEqual(table.writes, writes)
+
+    def test_buying_an_exited_stock_again_creates_a_new_summary(self):
+        for with_batch in (True, False):
+            with self.subTest(with_batch=with_batch):
+                old = [summary_row(0, trade_date="2026-01-01", **exited(5))]
+                if with_batch:
+                    old.append(batch_row(5, 100.0, **exited(5)))
+                table = FakeBreakdownTable(old)
+                before = [dict(row) for row in table.rows]
+                buy = make_order("o1", "BUY", 4, 150.0)
+                self.assertEqual(table.sync([buy]), (["ABC"], []))
+                self.assertEqual(table.rows[: len(old)], before)
+                new_batch, new_summary = table.rows[len(old):]
+                self.assertEqual((new_summary["row_type"], new_summary["total_qty"]), ("SUMMARY", 4))
+                self.assertEqual((new_summary["holding_status"], new_summary["buy_avg"]), ("Hldg", 150.0))
+                writes = table.writes
+                table.sync([buy])
+                self.assertEqual(table.writes, writes)
+
+                editor_df = getHldgBrk.build_breakdown_editor_rows(table.load())
+                groups = getHldgBrk.group_breakdown_rows(editor_df)
+                self.assertEqual([len(batches) for _, _, batches in groups], [1, int(with_batch)])
+                remaining = getHldgBrk.delete_breakdown_row(editor_df, str(new_summary["id"]))
+                self.assertEqual(len(remaining), len(old))
+                plan = getHldgBrk.plan_breakdown_edits(editor_df, remaining)
+                self.assertEqual(plan["errors"], [])
+
+                table.sync([buy, make_order("o2", "SELL", 4, 160.0)])
+                self.assertEqual(table.rows[: len(old)], before)
+                self.assertEqual([row for row in held_rows(table)], [])
+
+    def test_interrupted_second_buy_still_creates_its_summary(self):
+        table = FakeBreakdownTable([summary_row(0, **exited(5)), batch_row(5, 100.0, **exited(5))])
+        buy = make_order("o1", "BUY", 4, 150.0)
+        with patch.object(getHldgBrk, "_recalculate_or_create_holdings_summary", side_effect=RuntimeError("offline")):
+            table.sync([buy])
+        table.sync([buy])
+        self.assertEqual(table.rows[0]["holding_status"], "Exited")
+        self.assertEqual([row["total_qty"] for row in held_rows(table) if row["row_type"] == "SUMMARY"], [4])
+
+    def test_entries_never_change_existing_batches(self):
+        table = FakeBreakdownTable([summary_row(5), batch_row(5, 100.0, trade_type="MTF")])
+        entry = {"Symbol": "abc", "Date": date(2026, 1, 1), "Qty": 5, "Price": 100.0, "Trade Type": "", "Exit?": False}
+        table.run(getHldgBrk._insert_added_breakdown_entries, pd.DataFrame([entry]), {})
+        self.assertEqual([row["trade_type"] for row in table.rows if row["row_type"] == "BATCH"], ["MTF", "CNC"])
+        self.assertEqual([row[:2] for row in self.summaries(table)], [("CNC", 5), ("MTF", 5)])
+        for change in ({"Qty": -1}, {"Price": 0.0}, {"Exit?": True}):
+            with self.assertRaises(ValueError):
+                table.run(getHldgBrk._insert_added_breakdown_entries, pd.DataFrame([{**entry, **change}]), {})
+        self.assertEqual(len(table.rows), 4)
+
+    def test_summary_without_batches_keeps_its_shares(self):
+        entry = {"Symbol": "ABC", "Date": date(2026, 1, 1), "Qty": 4, "Price": 100.0, "Trade Type": "CNC", "Exit?": False}
+        table = FakeBreakdownTable([summary_row(10)])
+        with self.assertRaisesRegex(ValueError, "without batches"):
+            table.run(getHldgBrk._insert_added_breakdown_entries, pd.DataFrame([entry]), {})
+        sold = {**entry, "Exit?": True, "Exit Date": date(2026, 2, 1), "Exit Qty": 4, "Exit Price": 120.0}
+        table.run(getHldgBrk._insert_added_breakdown_entries, pd.DataFrame([sold]), {})
+        self.assertEqual(table.summary("ABC")["total_qty"], 10)
+
+    def test_upload_leaves_exited_and_other_trade_types_alone(self):
+        table = FakeBreakdownTable(
+            [
+                summary_row(5),
+                batch_row(5, 100.0, trade_type="MTF"),
+                batch_row(2, 90.0, **exited(2)),
+            ]
+        )
+        before = [dict(row) for row in table.rows[1:]]
+        batch = {"Row Type": "BATCH", "Symbol": "ABC", "Date": "2026-01-01"}
+        rows = [
+            {"Row Type": "SUMMARY", "Symbol": "ABC", "Total Qty": 99, "Buy Avg": 1.0},
+            {**batch, "Batch Qty": 3, "Batch Price": 100.0, "Trade Type": "CNC"},
+            {**batch, "Batch Qty": 7, "Batch Price": 90.0},
+        ]
+        notices = table.upload(*rows)
+        self.assertIn("already Exited", " ".join(notices))
+        self.assertEqual(table.rows[1:3], before)
+        self.assertEqual([(row["batch_qty"], row["trade_type"]) for row in table.rows[3:4]], [(3, "CNC")])
+        self.assertEqual([row[:2] for row in self.summaries(table)], [("CNC", 3), ("MTF", 5)])
+        table.upload(*rows)
+        self.assertEqual(len(table.rows), 5)
+
+    def test_upload_creates_and_updates_a_stock(self):
+        table = FakeBreakdownTable([])
+        rows = [
+            {"Row Type": "SUMMARY", "Symbol": "NEW", "Sector": "Banks", "Total Qty": 4, "Buy Avg": 10.0, "Trade Type": None},
+            {"Row Type": "BATCH", "Symbol": "NEW", "Date": "2026-01-01", "Batch Qty": 4, "Batch Price": 10.0, "Trade Type": None},
+        ]
+        self.assertEqual(table.upload(*rows), [])
+        self.assertEqual(sorted(row["row_type"] for row in table.rows), ["BATCH", "SUMMARY"])
+        self.assertEqual({(row["trade_type"], row["holding_status"]) for row in table.rows}, {("CNC", "Hldg")})
+        rows[1]["Batch Qty"] = 6
+        table.upload(*rows)
+        self.assertEqual((len(table.rows), table.summary("NEW")["total_qty"]), (2, 6))
+
+    def test_blanks_are_filled_without_guessing_mtf(self):
+        table = FakeBreakdownTable(
+            [
+                summary_row(5), batch_row(5, 100.0),
+                {**summary_row(4), "symbol": "MIX"}, {**batch_row(4, 10.0), "symbol": "MIX"},
+                {**summary_row(3, trade_type="SWING", holding_status="Review"), "symbol": "OWN"},
+                {**batch_row(3, 10.0, trade_type="SWING", holding_status="Review"), "symbol": "OWN"},
+                {**summary_row(2, sector="OPTIONS"), "symbol": "OPT"},
+                {**summary_row(0, **exited(2)), "symbol": "OLD"},
+            ]
+        )
+        holdings_df = pd.DataFrame([{"tradingsymbol": "MIX", "quantity": 0, "mtf": {"quantity": 4}}])
+        blanks_df = getHldgBrk.plan_breakdown_blanks(table.load(), holdings_df)
+        self.assertNotIn("OWN", set(blanks_df["Symbol"]))
+        table.run(getHldgBrk.fill_breakdown_blanks, blanks_df, holdings_df)
+        values = [(row["symbol"], row.get("trade_type"), row.get("holding_status")) for row in table.rows]
+        self.assertEqual(
+            values,
+            [("ABC", "CNC", "Hldg")] * 2 + [("MIX", None, "Hldg")] * 2 + [("OWN", "SWING", "Review")] * 2
+            + [("OPT", None, "Hldg"), ("OLD", "CNC", "Exited")],
+        )
 
 
 class KiteComparisonTests(unittest.TestCase):
@@ -750,6 +993,33 @@ class BreakdownEditorTests(unittest.TestCase):
         self.save(self.edit(2, Status=None))
         self.assertEqual(self.table.summary("ABC")["total_qty"], 15)
         self.assertIsNone(self.row(2)["exit_price"])
+
+    def test_status_accepts_any_text(self):
+        self.save(self.edit(2, Status=" Long term "))
+        self.original = getHldgBrk.build_breakdown_editor_rows(self.table.load())
+        self.save(self.edit(1, Status="Review"))
+        self.assertEqual((self.row(2)["holding_status"], self.row(1)["holding_status"]), ("Long term", "Review"))
+        self.assertEqual(self.table.summary("ABC")["total_qty"], 15)
+
+        # Partial sells and recalculated summaries keep the text; selling everything replaces it.
+        self.table.sync([make_order("o1", "SELL", 4, 120.0)])
+        self.assertEqual((self.row(2)["holding_status"], self.row(1)["holding_status"]), ("Long term", "Review"))
+        self.assertEqual(self.table.summary("ABC")["total_qty"], 11)
+        self.table.sync([make_order("o1", "SELL", 4, 120.0), make_order("o2", "SELL", 11, 120.0)])
+        self.assertEqual((self.row(2)["holding_status"], self.row(1)["holding_status"]), ("Exited", "Exited"))
+
+    def test_exited_status_keeps_its_meaning(self):
+        self.assertIn("Exited needs an Exit Date", self.errors(self.edit(2, Status="exited")))
+        self.assertIn("from its batches", self.errors(self.edit(1, Status="EXITED")))
+        self.assertIn("set Status to Exited", self.errors(self.edit(2, Status="Hold", Exit_Price=5.0)))
+        self.save(
+            self.edit(2, Status="EXITED", Exit_Date=pd.Timestamp("2026-03-01"), Exit_Qty=10, Exit_Price=150.0)
+        )
+        self.assertEqual(self.row(2)["holding_status"], "Exited")
+        self.original = getHldgBrk.build_breakdown_editor_rows(self.table.load())
+        self.save(self.edit(2, Status="Hold"))
+        self.assertEqual((self.row(2)["holding_status"], self.row(2)["exit_qty"]), ("Hold", None))
+        self.assertEqual(self.table.summary("ABC")["total_qty"], 15)
 
     def test_summary_amounts_are_editable_only_without_batches(self):
         self.assertIn("calculated from its batches", self.errors(self.edit(1, Total_Qty=20)))
