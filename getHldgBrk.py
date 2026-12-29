@@ -70,6 +70,11 @@ BREAKDOWN_SUGGESTION_COLUMN = "Suggestion"
 BREAKDOWN_ORDER_QTY_COLUMN = "Order Qty"
 BREAKDOWN_ORDER_TIMESTAMP_COLUMN = "Order Timestamp"
 BREAKDOWN_BATCH_ID_COLUMN = "Batch ID"
+BATCH_EDITOR_ID_COLUMN = "_batch_id"
+BREAKDOWN_CORRECTION_MESSAGE_KEY = "holdings_breakdown_correction_message"
+# Only delivery and margin-funded equity orders become holdings.
+HOLDING_ORDER_PRODUCTS = {"CNC", "MTF"}
+HOLDING_ORDER_EXCHANGES = {"NSE", "BSE"}
 
 def _json_safe_value(value: Any) -> Any:
     """Convert pandas/numpy values into JSON-safe primitives for Supabase."""
@@ -242,21 +247,40 @@ def _json_safe_record(record: dict[str, Any]) -> dict[str, Any]:
             safe_record[column] = _record_integer_value(safe_record[column])
     return safe_record
 
+def _source_order_quantities(value: Any) -> dict[str, int | None]:
+    """Parse "order_id" and "order_id:sold_qty" entries, oldest first."""
+    quantities: dict[str, int | None] = {}
+    for entry in str(_json_safe_value(value) or "").split(","):
+        order_id, _, quantity = entry.strip().partition(":")
+        if order_id:
+            quantities[order_id] = int(quantity) if quantity.isdigit() else None
+    return quantities
+
+
 def _source_order_ids(value: Any) -> set[str]:
-    return {
-        order_id.strip()
-        for order_id in str(value or "").split(",")
-        if order_id.strip()
-    }
+    return set(_source_order_quantities(value))
 
 
-def _with_source_order_id(record: dict[str, Any], order_id: Any) -> dict[str, Any]:
-    order_ids = _source_order_ids(record.get(ORDER_SOURCE_COLUMN))
+def _with_source_order_id(
+    record: dict[str, Any],
+    order_id: Any,
+    sold_quantity: int | None = None,
+) -> dict[str, Any]:
+    """Add an order to a batch; sells also record how many shares they took from it."""
+    quantities = _source_order_quantities(record.get(ORDER_SOURCE_COLUMN))
     normalized_order_id = str(order_id or "").strip()
     if normalized_order_id:
-        order_ids.add(normalized_order_id)
-    if order_ids:
-        record[ORDER_SOURCE_COLUMN] = ",".join(sorted(order_ids))
+        previous_quantity = quantities.pop(normalized_order_id, None)
+        quantities[normalized_order_id] = (
+            (previous_quantity or 0) + sold_quantity
+            if sold_quantity is not None
+            else previous_quantity
+        )
+    if quantities:
+        record[ORDER_SOURCE_COLUMN] = ",".join(
+            source_id if quantity is None else f"{source_id}:{quantity}"
+            for source_id, quantity in quantities.items()
+        )
     return record
 
 
@@ -470,6 +494,8 @@ def _normalized_symbol_series(series: pd.Series) -> pd.Series:
 
 
 def _normalized_symbol_value(symbol: Any) -> str:
+    if isinstance(symbol, float) and math.isnan(symbol):
+        return ""  # A blank value, not a symbol or ISIN called "NAN".
     return str(symbol or "").upper().strip()
 
 
@@ -837,10 +863,37 @@ def _recompute_breakdown_record(record: dict[str, Any], ltp_by_symbol: dict[str,
     return record
 
 
+def _batch_totals(batch_df: pd.DataFrame) -> tuple[int, float]:
+    """Return the held quantity and invested amount of a symbol's batches."""
+    if batch_df.empty:
+        return 0, 0.0
+    qty = pd.to_numeric(batch_df.get("batch_qty", pd.Series(dtype=float)), errors="coerce").fillna(0)
+    if "holding_status" in batch_df.columns:
+        exited_rows = batch_df["holding_status"].apply(_is_exited_status)
+        exit_qty = pd.to_numeric(
+            batch_df.get("exit_qty", pd.Series(index=batch_df.index, dtype=float)), errors="coerce"
+        ).fillna(0)
+        qty = qty.where(~exited_rows, (qty - exit_qty).clip(lower=0))
+    price = pd.to_numeric(batch_df.get("batch_price", pd.Series(dtype=float)), errors="coerce").fillna(0)
+    return int(qty.sum()), float((qty * price).sum())
+
+
+def _summary_matches_batches(symbol_df: pd.DataFrame) -> bool:
+    """Check a symbol's summary quantity, buy average and status against its batches."""
+    row_type = symbol_df["row_type"].astype(str).str.upper().str.strip()
+    summaries = symbol_df[row_type.eq("SUMMARY")]
+    total_qty, invested = _batch_totals(symbol_df[row_type.eq("BATCH")])
+    buy_avg = invested / total_qty if total_qty else 0.0
+    return not summaries.empty and all(
+        _int_input_value(summary.get("total_qty")) == total_qty
+        and abs(_float_input_value(summary.get("buy_avg")) - buy_avg) < 0.01
+        and _is_exited_status(summary.get("holding_status")) == (total_qty == 0)
+        for _, summary in summaries.iterrows()
+    )
+
+
 def _recalculate_summary_from_supabase_batches(summary: pd.Series, ltp_by_symbol: dict[str, float]) -> None:
     if not _row_has_id(summary):
-        return
-    if str(summary.get("trade_type") or "").upper().strip() == "MTF":
         return
 
     symbol = summary.get("symbol")
@@ -856,19 +909,10 @@ def _recalculate_summary_from_supabase_batches(summary: pd.Series, ltp_by_symbol
     symbol_series = holdings_breakdown_df["symbol"].astype(str).str.upper().str.strip()
     batch_df = holdings_breakdown_df[row_type.eq("BATCH") & symbol_series.eq(symbol_key)].copy()
 
-    if batch_df.empty:
-        total_qty = 0
-        invested = 0.0
-    else:
-        qty = pd.to_numeric(batch_df.get("batch_qty", pd.Series(dtype=float)), errors="coerce").fillna(0)
-        if "holding_status" in batch_df.columns:
-            exited_rows = batch_df["holding_status"].apply(_is_exited_status)
-            exit_qty = pd.to_numeric(batch_df.get("exit_qty", pd.Series(dtype=float)), errors="coerce").fillna(0)
-            qty = qty.where(~exited_rows, (qty - exit_qty).clip(lower=0))
-        price = pd.to_numeric(batch_df.get("batch_price", pd.Series(dtype=float)), errors="coerce").fillna(0)
-        total_qty = int(qty.sum())
-        invested = float((qty * price).sum())
+    if batch_df.empty and str(summary.get("trade_type") or "").upper().strip() == "MTF":
+        return  # Summary-only MTF holding: there are no batches to total.
 
+    total_qty, invested = _batch_totals(batch_df)
     buy_avg = invested / total_qty if total_qty else 0.0
     ltp = _record_numeric_value(_lookup_ltp(ltp_by_symbol, symbol_key, summary.get("ltp")))
     present_value = total_qty * ltp if ltp is not None else None
@@ -1063,6 +1107,7 @@ def _apply_batch_exit(
     ltp_by_symbol: dict[str, float],
     source_order_id: Any = None,
 ) -> None:
+    """Reduce the batch, or mark it Exited once all of its shares are sold."""
     row_id = _row_id(row)
     batch_qty = _int_input_value(row.get("batch_qty"))
 
@@ -1087,14 +1132,12 @@ def _apply_batch_exit(
             },
             ltp_by_symbol,
         )
+        _with_source_order_id(active_record, source_order_id, exit_qty)
         update_holdings_breakdown_row(row_id, active_record)
-        exited_record = _exit_batch_record(row, exit_date, exit_price, exit_qty)
-        _with_source_order_id(exited_record, source_order_id)
-        insert_holdings_breakdown_row(exited_record)
         return
 
     exited_record = _exit_batch_record(row, exit_date, exit_price, exit_qty)
-    _with_source_order_id(exited_record, source_order_id)
+    _with_source_order_id(exited_record, source_order_id, exit_qty)
     update_holdings_breakdown_row(row_id, exited_record)
 
 
@@ -1113,7 +1156,12 @@ def _render_exit_form(
         with input_cols[0]:
             exit_date = st.date_input("Exit Date", value=date.today())
         with input_cols[1]:
-            exit_price = st.number_input("Exit Price", value=0.0, format="%.2f")
+            exit_price = st.number_input(
+                "Exit Price",
+                value=0.0,
+                format="%.2f",
+                help="Saved when the whole batch is exited. A partial exit only reduces the batch.",
+            )
         with input_cols[2]:
             exit_qty = st.number_input(
                 "Exit Qty",
@@ -1297,6 +1345,22 @@ def _canonical_symbol_sector(symbol_df: pd.DataFrame) -> str | None:
 
     sector = _json_safe_value(summary_rows.iloc[0].get("sector"))
     return str(sector).strip() if sector is not None else None
+
+
+def _has_unbatched_summary(symbol_df: pd.DataFrame) -> bool:
+    """Return True when an active summary holds shares that no active batch accounts for."""
+    if symbol_df.empty or "row_type" not in symbol_df.columns:
+        return False
+    row_type = symbol_df["row_type"].astype(str).str.upper().str.strip()
+    summary_qty = sum(
+        max(_int_input_value(row.get("total_qty")), 0)
+        for _, row in symbol_df[row_type.eq("SUMMARY")].iterrows()
+        if not _is_exited_status(row.get("holding_status"))
+    )
+    batch_qty = sum(
+        _active_batch_exit_qty(row) for _, row in symbol_df[row_type.eq("BATCH")].iterrows()
+    )
+    return summary_qty > 0 and batch_qty == 0
 
 
 def _insert_added_breakdown_entries(entries_df: pd.DataFrame, ltp_by_symbol: dict[str, float]) -> list[str]:
@@ -1523,6 +1587,9 @@ def _insert_added_breakdown_entries(entries_df: pd.DataFrame, ltp_by_symbol: dic
             continue
         summaries = symbol_df[symbol_df["row_type"].astype(str).str.upper().str.strip().eq("SUMMARY")]
         for _, summary in summaries.iterrows():
+            is_mtf_summary = str(summary.get("trade_type") or "").upper().strip() == "MTF"
+            if is_mtf_summary and _has_unbatched_summary(existing_by_symbol[symbol]):
+                continue  # Totalling batches would drop the shares held only in the summary.
             _recalculate_summary_from_supabase_batches(summary, ltp_by_symbol)
 
     return sorted(affected_symbols)
@@ -1584,6 +1651,19 @@ def _render_symbol_discrepancy_forms(
     for column in blank_row.columns:
         if column not in prepared_df.columns:
             prepared_df[column] = blank_row.iloc[0][column]
+    # The editor rejects text columns that hold only blanks, such as an unknown sector.
+    for column in (
+        "Symbol",
+        "Sector",
+        "Source Order ID",
+        BREAKDOWN_SUGGESTION_COLUMN,
+        BREAKDOWN_ORDER_TIMESTAMP_COLUMN,
+    ):
+        prepared_df[column] = prepared_df[column].fillna("").astype(str)
+    for column in ("Qty", "Price", "Exit Qty", "Exit Price", BREAKDOWN_BATCH_ID_COLUMN):
+        prepared_df[column] = pd.to_numeric(prepared_df[column], errors="coerce")
+    for column in ("MTF?", "Bonus?"):
+        prepared_df[column] = prepared_df[column].eq(True)
     prepared_df["_symbol_key"] = prepared_df["Symbol"].apply(_normalized_symbol_value)
     prepared_df = prepared_df[prepared_df["_symbol_key"].ne("")]
     if prepared_df.empty:
@@ -1621,72 +1701,617 @@ def _render_symbol_discrepancy_forms(
     return sorted(set(affected_symbols))
 
 
-def update_holdings_breakdown_from_orders(orders: list[dict[str, Any]]) -> list[str]:
-    order_events: list[dict[str, Any]] = []
-    st.session_state[ORDER_SYNC_SKIPPED_SELLS_STATE_KEY] = []
-    existing_df = load_holdings_breakdown_from_supabase()
-    processed_order_ids = {
-        order_id
-        for value in existing_df.get(ORDER_SOURCE_COLUMN, pd.Series(dtype=object))
-        for order_id in _source_order_ids(value)
-    }
-    today = date.today()
-    for order in orders:
-        if str(order.get("status") or "").upper().strip() != "COMPLETE":
-            continue
+def _active_symbol_batches(breakdown_df: pd.DataFrame, symbol: str) -> list[pd.Series]:
+    """Return a symbol's batches that still hold shares, oldest first."""
+    if breakdown_df.empty or "symbol" not in breakdown_df.columns:
+        return []
+    rows = breakdown_df[breakdown_df["symbol"].apply(_normalized_symbol_value).eq(symbol)]
+    return sorted(
+        (
+            row
+            for _, row in rows.iterrows()
+            if str(row.get("row_type") or "").upper().strip() == "BATCH"
+            and _row_has_id(row)
+            and _active_batch_exit_qty(row) > 0
+        ),
+        key=_batch_fifo_sort_key,
+    )
 
-        order_id = str(order.get("order_id") or "").strip()
-        symbol = _normalized_symbol_value(order.get("tradingsymbol"))
-        quantity = _record_integer_value(order.get("filled_quantity"))
-        price = _record_numeric_value(order.get("average_price"))
-        parsed_trade_date = _parse_trade_date(order.get("order_timestamp"))
-        trade_date = parsed_trade_date.isoformat() if parsed_trade_date else None
-        if (
-            not order_id
-            or order_id in processed_order_ids
-            or parsed_trade_date != today
-            or not symbol
-            or quantity is None
-            or quantity <= 0
-            or price is None
-            or trade_date is None
-        ):
-            continue
 
-        transaction_type = str(order.get("transaction_type") or "").upper().strip()
-        is_mtf_order = str(order.get("product") or "").upper().strip() == "MTF"
-        if transaction_type == "BUY":
-            order_events.append(
-                {
-                    "date": trade_date,
-                    "timestamp": str(order.get("order_timestamp") or ""),
-                    "order_id": order_id,
-                    "type": "BUY",
-                    "data": {
-                        "Symbol": symbol,
-                        "Qty": quantity,
-                        "Price": price,
-                        "Date": trade_date,
-                        "Exit?": False,
-                        "MTF?": is_mtf_order,
+def build_batch_editor_rows(
+    breakdown_df: pd.DataFrame,
+    symbol: str,
+    suggestions: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Return the editable batches of a symbol, plus a row for shares missing from them."""
+    rows = [
+        {
+            BATCH_EDITOR_ID_COLUMN: str(_row_id(batch)),
+            "Date": _parse_trade_date(batch.get("trade_date")),
+            "Qty": _active_batch_exit_qty(batch),
+            "Price": _record_numeric_value(batch.get("batch_price")),
+            "MTF?": str(batch.get("trade_type") or "").upper().strip() == "MTF",
+            "Bonus?": _is_bonus_trade_type(batch.get("trade_type")),
+        }
+        for batch in _active_symbol_batches(breakdown_df, symbol)
+    ]
+    if not rows and not breakdown_df.empty:
+        # A holding saved without batches: start from its summary so no shares are dropped.
+        active_df = _active_breakdown_df(breakdown_df)
+        for _, summary in active_df.iterrows():
+            if (
+                str(summary.get("row_type") or "").upper().strip() == "SUMMARY"
+                and _normalized_symbol_value(summary.get("symbol")) == symbol
+            ):
+                rows.append(
+                    {
+                        BATCH_EDITOR_ID_COLUMN: None,
+                        "Date": _parse_trade_date(summary.get("trade_date")),
+                        "Qty": _int_input_value(summary.get("total_qty")),
+                        "Price": _record_numeric_value(summary.get("buy_avg")),
+                        "MTF?": str(summary.get("trade_type") or "").upper().strip() == "MTF",
                         "Bonus?": False,
-                        "Source Order ID": order_id,
-                    },
-                }
-            )
-    affected_symbols: set[str] = set()
-    for event in sorted(
-        order_events,
-        key=lambda item: (item["date"], item["timestamp"], item["order_id"]),
-    ):
-        affected_symbols.update(
-            _insert_added_breakdown_entries(pd.DataFrame([event["data"]]), {})
+                    }
+                )
+    if suggestions is not None:
+        for _, suggestion in suggestions.iterrows():
+            if not suggestion.get("Exit?"):
+                rows.append(
+                    {
+                        BATCH_EDITOR_ID_COLUMN: None,
+                        "Date": suggestion.get("Date"),
+                        "Qty": suggestion.get("Qty"),
+                        "Price": suggestion.get("Price"),
+                        "MTF?": bool(suggestion.get("MTF?")),
+                        "Bonus?": False,
+                    }
+                )
+    editor_df = pd.DataFrame(
+        rows, columns=[BATCH_EDITOR_ID_COLUMN, "Date", "Qty", "Price", "MTF?", "Bonus?"]
+    )
+    editor_df["Date"] = pd.to_datetime(editor_df["Date"])
+    return editor_df.astype(
+        {BATCH_EDITOR_ID_COLUMN: object, "Qty": float, "Price": float, "MTF?": bool, "Bonus?": bool}
+    )
+
+
+def plan_batch_edits(
+    original_df: pd.DataFrame,
+    edited_df: pd.DataFrame,
+    protected_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Compare the edited batches with the saved ones; return the writes needed and any errors."""
+
+    def _values(row: pd.Series) -> dict[str, Any]:
+        return {
+            "trade_date": _normalize_trade_date(row.get("Date")),
+            "batch_qty": _record_numeric_value(row.get("Qty")),
+            "batch_price": _record_numeric_value(row.get("Price")),
+            "trade_type": (
+                "MTF" if row.get("MTF?") == True  # noqa: E712
+                else "BONUS" if row.get("Bonus?") == True  # noqa: E712
+                else None
+            ),
+        }
+
+    original_by_id = {
+        row[BATCH_EDITOR_ID_COLUMN]: _values(row)
+        for _, row in original_df.iterrows()
+        if isinstance(row[BATCH_EDITOR_ID_COLUMN], str)
+    }
+    updates: dict[str, dict[str, Any]] = {}
+    inserts: list[dict[str, Any]] = []
+    errors: list[str] = []
+    kept_ids: set[str] = set()
+    for row_number, (_, row) in enumerate(edited_df.iterrows(), start=1):
+        values = _values(row)
+        row_id = row.get(BATCH_EDITOR_ID_COLUMN)
+        is_saved = isinstance(row_id, str)
+        if is_saved:
+            kept_ids.add(row_id)
+        elif all(values[key] is None for key in ("trade_date", "batch_qty", "batch_price")):
+            continue
+        changes = {
+            key: value
+            for key, value in values.items()
+            if not is_saved or value != original_by_id[row_id][key]
+        }
+        if not changes:
+            continue
+        quantity, price = values["batch_qty"], values["batch_price"]
+        if values["trade_date"] is None:
+            errors.append(f"Row {row_number}: enter a date.")
+        elif values["trade_date"] > date.today().isoformat():
+            errors.append(f"Row {row_number}: the date is in the future.")
+        if quantity is None or quantity <= 0 or quantity != int(quantity):
+            errors.append(f"Row {row_number}: enter a whole quantity above 0, or delete the row.")
+        if price is None or price < 0:
+            errors.append(f"Row {row_number}: enter a price.")
+        elif price == 0 and values["trade_type"] != "BONUS":
+            errors.append(f"Row {row_number}: price is zero. Tick Bonus? if these are bonus shares.")
+        if row.get("MTF?") == True and row.get("Bonus?") == True:  # noqa: E712
+            errors.append(f"Row {row_number}: tick MTF? or Bonus?, not both.")
+        if is_saved:
+            updates[row_id] = changes
+        else:
+            inserts.append(values)
+
+    deletes = [row_id for row_id in original_by_id if row_id not in kept_ids]
+    if set(deletes) & (protected_ids or set()):
+        errors.append(
+            "A batch used by one of today's orders can't be deleted today, because the next "
+            "Fetch Holdings would save that order again. Change its quantity instead."
+        )
+    if deletes and not kept_ids and not inserts:
+        errors.append("Keep at least one batch. If you sold all the shares, record them as sold.")
+    return {"updates": updates, "inserts": inserts, "deletes": deletes, "errors": errors}
+
+
+def save_batch_edits(
+    symbol: str,
+    original_df: pd.DataFrame,
+    plan: dict[str, Any],
+    ltp_by_symbol: dict[str, float],
+    *,
+    isin: str | None = None,
+) -> None:
+    """Write the planned batch changes, then update the summary from the batches."""
+    symbol_df = load_holdings_breakdown_for_symbols([symbol])
+    current_df = build_batch_editor_rows(symbol_df, symbol)
+    shown_batches, current_batches = (
+        frame[frame[BATCH_EDITOR_ID_COLUMN].notna()].reset_index(drop=True)
+        for frame in (original_df, current_df)
+    )
+    if not shown_batches.equals(current_batches):
+        raise ValueError(
+            f"{symbol}'s batches changed since this table was opened. Nothing was saved; "
+            "check the reloaded batches and edit again."
         )
 
-    if not order_events:
-        return []
+    batches = {str(_row_id(row)): row for row in _active_symbol_batches(symbol_df, symbol)}
+    details = {
+        "row_type": "BATCH",
+        "symbol": symbol,
+        "sector": _canonical_symbol_sector(symbol_df),
+        "isin": _canonical_symbol_isin(symbol_df) or _normalized_symbol_value(isin) or None,
+    }
+    for values in plan["inserts"]:
+        insert_holdings_breakdown_row(
+            _recompute_breakdown_record({**details, **values}, ltp_by_symbol)
+        )
+    for row_id, changes in plan["updates"].items():
+        batch = batches[row_id]
+        record = _recompute_breakdown_record(
+            {
+                "row_type": "BATCH",
+                "symbol": symbol,
+                "trade_date": batch.get("trade_date"),
+                "batch_qty": batch.get("batch_qty"),
+                "batch_price": batch.get("batch_price"),
+                "ltp": batch.get("ltp"),
+                **changes,
+            },
+            ltp_by_symbol,
+        )
+        update_holdings_breakdown_row(_row_id(batch), record)
+    for row_id in plan["deletes"]:
+        delete_holdings_breakdown_row(_row_id(batches[row_id]))
+    _recalculate_or_create_holdings_summary(symbol, ltp_by_symbol)
 
-    return sorted(affected_symbols)
+
+def _finish_breakdown_correction(symbol: str, level: str, message: str) -> None:
+    """Reload the stock and rerun, so the page always shows what is really saved."""
+    try:
+        _refresh_holdings_breakdown_state_for_symbols([symbol])
+    except Exception as exc:
+        level, message = "warning", f"{message} The breakdown could not be reloaded: {exc}"
+    st.session_state[BREAKDOWN_CORRECTION_MESSAGE_KEY] = (level, message)
+    st.rerun()
+
+
+def _render_sold_shares_form(
+    symbol: str, quantity: int, ltp_by_symbol: dict[str, float]
+) -> None:
+    with st.form(f"correct_breakdown_sold_{symbol}"):
+        st.markdown("**Sold these shares?** Record the sale and the oldest batches are reduced first.")
+        quantity_col, date_col, price_col = st.columns(3)
+        sold_quantity = quantity_col.number_input(
+            "Qty sold", min_value=1, max_value=quantity, value=quantity, step=1
+        )
+        sold_date = date_col.date_input("Sale date", value=date.today(), max_value=date.today())
+        sold_price = price_col.number_input("Sale price", min_value=0.0, value=0.0, format="%.2f")
+        submitted = st.form_submit_button("Record sale", type="primary")
+    if not submitted:
+        return
+    if sold_price <= 0:
+        st.error("Enter the sale price.")
+        return
+    try:
+        saved_quantity = _apply_fifo_sell_suggestion(
+            symbol,
+            int(sold_quantity),
+            exit_date=sold_date,
+            exit_price=float(sold_price),
+            source_order_id=None,
+            ltp_by_symbol=ltp_by_symbol,
+        )
+        result = ("success", f"{symbol}: recorded {saved_quantity} share(s) sold.")
+    except Exception as exc:
+        result = ("error", f"{symbol}: the sale was not fully saved. Check the batches. {exc}")
+    _finish_breakdown_correction(symbol, *result)
+
+
+def render_breakdown_correction(
+    comparison_df: pd.DataFrame,
+    holdings_df: pd.DataFrame,
+    breakdown_df: pd.DataFrame,
+    suggestions: pd.DataFrame,
+    orders: list[dict[str, Any]],
+    ltp_by_symbol: dict[str, float],
+) -> None:
+    """Edit the batches of one mismatched stock against its Kite quantity."""
+    message = st.session_state.pop(BREAKDOWN_CORRECTION_MESSAGE_KEY, None)
+    if message:
+        getattr(st, message[0])(message[1])
+    mismatches = comparison_df[~comparison_df["Status"].astype(str).str.startswith("Matches")]
+    if mismatches.empty:
+        return
+    status_by_symbol = dict(zip(mismatches["Symbol"], mismatches["Status"]))
+    symbol = st.selectbox(
+        "Select a mismatched stock to correct",
+        list(status_by_symbol),
+        index=None,
+        placeholder="Select a stock",
+        key="holdings_breakdown_correction_symbol",
+        format_func=lambda value: f"{value} — {status_by_symbol.get(value, '')}",
+    )
+    if not symbol:
+        return
+
+    comparison = mismatches[mismatches["Symbol"].eq(symbol)].iloc[0]
+    symbol_suggestions = (
+        suggestions[suggestions["Symbol"].eq(symbol)] if not suggestions.empty else suggestions
+    )
+    original_df = build_batch_editor_rows(breakdown_df, symbol, symbol_suggestions)
+    saved_quantity = sum(
+        _active_batch_exit_qty(batch) for batch in _active_symbol_batches(breakdown_df, symbol)
+    )
+    table_quantity = int(comparison["Breakdown Qty"])
+    if table_quantity and saved_quantity != table_quantity and (
+        saved_quantity or original_df.empty
+    ):
+        st.info(
+            f"{symbol}'s batches are stored under more than one symbol, so they can't be corrected "
+            "here. Use the holding selector below."
+        )
+        return
+
+    needs_order_review = comparison["Status"] == "Today's order needs review"
+    if needs_order_review:
+        st.info(
+            "Correct the batches to what you held before today's unsaved order, save, then click "
+            "Fetch Holdings to apply the order."
+        )
+    for note in symbol_suggestions.get(BREAKDOWN_SUGGESTION_COLUMN, pd.Series(dtype=object)).unique():
+        if not original_df[BATCH_EDITOR_ID_COLUMN].notna().all():
+            st.caption(f"The last row is suggested and not saved yet. {note}.")
+
+    signature = hashlib.sha1(original_df.to_csv(index=False).encode("utf-8")).hexdigest()[:10]
+    edited_df = st.data_editor(
+        original_df,
+        width="stretch",
+        hide_index=True,
+        num_rows="dynamic",
+        column_config={
+            BATCH_EDITOR_ID_COLUMN: None,
+            "Date": st.column_config.DateColumn("Date", max_value=date.today()),
+            "Qty": st.column_config.NumberColumn("Qty", min_value=1, step=1, format="%d"),
+            "Price": st.column_config.NumberColumn("Price", min_value=0.0, format="%.2f"),
+            "MTF?": st.column_config.CheckboxColumn("MTF?", default=False),
+            "Bonus?": st.column_config.CheckboxColumn("Bonus?", default=False),
+        },
+        key=f"correct_breakdown_editor_{symbol}_{signature}",
+    )
+
+    quantities = pd.to_numeric(edited_df["Qty"], errors="coerce").fillna(0)
+    prices = pd.to_numeric(edited_df["Price"], errors="coerce").fillna(0)
+    total = int(quantities.sum())
+    target = table_quantity + int(comparison["Difference"])
+    total_col, average_col, kite_col = st.columns(3)
+    total_col.metric("Batch total", total)
+    average_col.metric("Buy average", f"{(quantities * prices).sum() / total:,.2f}" if total else "-")
+    if needs_order_review:
+        kite_col.metric("Kite quantity", int(comparison["Kite Qty"]))
+    else:
+        kite_col.metric(
+            "Kite quantity",
+            target,
+            delta="Matches" if total == target else f"{total - target:+d} in batches",
+            delta_color="normal" if total == target else "off",
+            help="Allows for today's trades that Kite has not moved into holdings yet.",
+        )
+
+    today_order_ids = {event["order_id"] for event in _today_holdings_order_events(orders)}
+    protected_ids = {
+        str(_row_id(batch))
+        for batch in _active_symbol_batches(breakdown_df, symbol)
+        if _source_order_ids(batch.get(ORDER_SOURCE_COLUMN)) & today_order_ids
+    }
+    plan = plan_batch_edits(original_df, edited_df, protected_ids)
+    for error in plan["errors"]:
+        st.error(error)
+    change_count = sum(len(plan[key]) for key in ("inserts", "updates", "deletes"))
+    if change_count:
+        st.caption(
+            f"To save: {len(plan['inserts'])} added, {len(plan['updates'])} changed, "
+            f"{len(plan['deletes'])} deleted."
+        )
+    summary_differs = comparison["Status"] == "Summary differs from batches"
+    if summary_differs and not change_count:
+        st.caption("The batches match Kite. Save to update the summary from them.")
+    if st.button(
+        f"Save {symbol} batches",
+        type="primary",
+        key=f"correct_breakdown_save_{symbol}",
+        disabled=bool(plan["errors"]) or not (change_count or summary_differs),
+    ):
+        holding = holdings_df[
+            holdings_df["tradingsymbol"].apply(_normalized_symbol_value).eq(symbol)
+        ]
+        isin = holding.iloc[0].get("isin") if not holding.empty else None
+        try:
+            save_batch_edits(symbol, original_df, plan, ltp_by_symbol, isin=isin)
+            result = ("success", f"{symbol}: batches and summary saved.")
+        except Exception as exc:
+            result = ("error", f"{symbol}: {exc}")
+        _finish_breakdown_correction(symbol, *result)
+
+    exit_quantity = int(
+        pd.to_numeric(
+            symbol_suggestions.get("Exit Qty", pd.Series(dtype=float)), errors="coerce"
+        ).fillna(0).sum()
+    )
+    if exit_quantity and not change_count:
+        _render_sold_shares_form(symbol, exit_quantity, ltp_by_symbol)
+
+
+def is_holdings_order(order: dict[str, Any]) -> bool:
+    """Return True for completed CNC/MTF equity orders, which are the ones that change holdings."""
+    return (
+        str(order.get("status") or "").upper().strip() == "COMPLETE"
+        and str(order.get("product") or "").upper().strip() in HOLDING_ORDER_PRODUCTS
+        and str(order.get("exchange") or "").upper().strip() in HOLDING_ORDER_EXCHANGES
+    )
+
+
+def _today_holdings_order_events(orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return today's valid holdings orders, oldest first and without duplicates."""
+    events: dict[str, dict[str, Any]] = {}
+    for order in orders:
+        order_id = str(order.get("order_id") or "").strip()
+        symbol = _normalized_symbol_value(order.get("tradingsymbol"))
+        side = str(order.get("transaction_type") or "").upper().strip()
+        quantity = _record_integer_value(order.get("filled_quantity"))
+        price = _record_numeric_value(order.get("average_price"))
+        trade_date = _parse_trade_date(order.get("order_timestamp"))
+        if (
+            not is_holdings_order(order)
+            or not order_id
+            or not symbol
+            or side not in {"BUY", "SELL"}
+            or not quantity
+            or quantity < 0
+            or price is None
+            or trade_date != date.today()
+        ):
+            continue
+        events[order_id] = {
+            "order_id": order_id,
+            "symbol": symbol,
+            "side": side,
+            "quantity": quantity,
+            "price": price,
+            "date": trade_date,
+            "timestamp": str(order.get("order_timestamp") or ""),
+            "is_mtf": str(order.get("product") or "").upper().strip() == "MTF",
+        }
+    return sorted(events.values(), key=lambda event: (event["timestamp"], event["order_id"]))
+
+
+def update_holdings_breakdown_from_orders(
+    orders: list[dict[str, Any]],
+    ltp_by_symbol: dict[str, float] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Save today's buys and fully matched FIFO sells; return changed symbols and notices."""
+    ltp_by_symbol = ltp_by_symbol or {}
+    affected_symbols: set[str] = set()
+    blocked_symbols: set[str] = set()
+    notices: list[str] = []
+
+    for event in _today_holdings_order_events(orders):
+        symbol, side, order_id = event["symbol"], event["side"], event["order_id"]
+        if symbol in blocked_symbols:
+            notices.append(
+                f"{symbol}: {side.lower()} order {order_id} is waiting for an earlier order."
+            )
+            continue
+        try:
+            symbol_df = load_holdings_breakdown_for_symbols([symbol])
+            if side == "BUY":
+                if _order_source_applied_quantity(symbol_df, order_id, "BUY") > 0:
+                    if not _summary_matches_batches(symbol_df):
+                        affected_symbols.add(symbol)
+                        _recalculate_or_create_holdings_summary(symbol, ltp_by_symbol)
+                    continue
+                if _has_unbatched_summary(symbol_df):
+                    blocked_symbols.add(symbol)
+                    notices.append(
+                        f"{symbol}: buy order {order_id} was not saved because the existing "
+                        "holding has no batches. Add its batches first."
+                    )
+                    continue
+                entry = {
+                    "Symbol": symbol,
+                    "Qty": event["quantity"],
+                    "Price": event["price"],
+                    "Date": event["date"],
+                    "Exit?": False,
+                    "MTF?": event["is_mtf"],
+                    "Bonus?": False,
+                    "Source Order ID": order_id,
+                }
+                affected_symbols.add(symbol)
+                _insert_added_breakdown_entries(pd.DataFrame([entry]), ltp_by_symbol)
+                continue
+
+            remaining = event["quantity"] - _order_source_applied_quantity(
+                symbol_df, order_id, "SELL"
+            )
+            if remaining <= 0:
+                if not _summary_matches_batches(symbol_df):
+                    affected_symbols.add(symbol)
+                    _recalculate_or_create_holdings_summary(symbol, ltp_by_symbol)
+                continue
+            available = sum(
+                quantity
+                for _, quantity in _fifo_exit_allocations(
+                    [row for _, row in symbol_df.iterrows()], remaining
+                )
+            )
+            if available < remaining:
+                blocked_symbols.add(symbol)
+                notices.append(
+                    f"{symbol}: sell order {order_id} needs review because the breakdown has "
+                    f"{available} of the {remaining} share(s) sold."
+                )
+                continue
+            affected_symbols.add(symbol)
+            _apply_fifo_sell_suggestion(
+                symbol,
+                remaining,
+                exit_date=event["date"],
+                exit_price=event["price"],
+                source_order_id=order_id,
+                ltp_by_symbol=ltp_by_symbol,
+            )
+        except Exception as exc:
+            blocked_symbols.add(symbol)
+            notices.append(f"{symbol}: {side.lower()} order {order_id} could not be saved: {exc}")
+
+    return sorted(affected_symbols), notices
+
+
+def order_breakdown_status(order: dict[str, Any], holdings_breakdown_df: pd.DataFrame) -> str:
+    """Describe whether an order is reflected in the breakdown."""
+    if not is_holdings_order(order):
+        return "Not a holding"
+    side = str(order.get("transaction_type") or "").upper().strip()
+    applied = _order_source_applied_quantity(
+        holdings_breakdown_df, str(order.get("order_id") or "").strip(), side
+    )
+    quantity = _record_integer_value(order.get("filled_quantity")) or 0
+    if side == "BUY":
+        # Later sells reduce the bought batch, so finding the order is enough.
+        return "Saved" if applied else "Needs review"
+    return "Saved" if quantity and applied >= quantity else "Needs review"
+
+
+def build_today_breakdown_changes(
+    orders: list[dict[str, Any]],
+    holdings_breakdown_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """List each batch added, reduced or exited by today's orders."""
+    changes: list[dict[str, Any]] = []
+    for event in _today_holdings_order_events(orders):
+        base = {
+            "Time": event["timestamp"][11:19],
+            "Symbol": event["symbol"],
+            "Order ID": event["order_id"],
+        }
+        if event["side"] == "BUY":
+            if _order_source_applied_quantity(holdings_breakdown_df, event["order_id"], "BUY"):
+                changes.append(
+                    {
+                        **base,
+                        "Change": "Batch added",
+                        "Qty": event["quantity"],
+                        "Batch Date": event["date"],
+                        "Buy Price": event["price"],
+                        "Sell Price": None,
+                        "P&L": None,
+                    }
+                )
+            continue
+        for _, row in holdings_breakdown_df.iterrows():
+            quantity = _row_sold_quantity(row, event["order_id"])
+            if not quantity:
+                continue
+            order_ids = list(_source_order_quantities(row.get(ORDER_SOURCE_COLUMN)))
+            closed_batch = (
+                _is_exited_status(row.get("holding_status")) and order_ids[-1] == event["order_id"]
+            )
+            buy_price = _record_numeric_value(row.get("batch_price"))
+            sell_price = event["price"]
+            changes.append(
+                {
+                    **base,
+                    "Change": "Batch exited" if closed_batch else "Batch reduced",
+                    "Qty": quantity,
+                    "Batch Date": _parse_trade_date(row.get("trade_date")),
+                    "Buy Price": buy_price,
+                    "Sell Price": sell_price,
+                    "P&L": (
+                        quantity * (sell_price - buy_price)
+                        if buy_price is not None
+                        else None
+                    ),
+                }
+            )
+    columns = [
+        "Time", "Symbol", "Change", "Qty", "Batch Date",
+        "Buy Price", "Sell Price", "P&L", "Order ID",
+    ]
+    return pd.DataFrame(changes, columns=columns)
+
+
+def display_breakdown_for_symbols(
+    holdings_breakdown_df: pd.DataFrame,
+    symbols: list[str],
+    ltp_by_symbol: dict[str, float],
+) -> None:
+    """Show the read-only summary and active batches of the given symbols."""
+    if holdings_breakdown_df.empty or "symbol" not in holdings_breakdown_df.columns:
+        return
+    symbol_keys = holdings_breakdown_df["symbol"].apply(_normalized_symbol_value)
+    selected_df = holdings_breakdown_df[symbol_keys.isin(_normalized_symbol_values(symbols))]
+    if selected_df.empty:
+        return
+    enriched_df, _ = enrich_holdings_breakdown_with_ltp(selected_df, ltp_by_symbol)
+    active_df = _active_breakdown_df(enriched_df)
+    if active_df.empty:
+        return
+    # The preview groups batches under the summary row that precedes them.
+    active_df = active_df.assign(
+        _symbol_key=active_df["symbol"].apply(_normalized_symbol_value),
+        _is_batch=active_df["row_type"].astype(str).str.upper().str.strip().eq("BATCH"),
+    ).sort_values(["_symbol_key", "_is_batch"], kind="stable")
+    display_holdings_breakdown_preview(active_df.drop(columns=["_symbol_key", "_is_batch"]))
+
+
+def _row_sold_quantity(row: pd.Series, order_id: str) -> int:
+    """Return how many of a batch's shares were sold by the given order."""
+    quantities = _source_order_quantities(row.get(ORDER_SOURCE_COLUMN))
+    if str(row.get("row_type") or "").upper().strip() != "BATCH" or order_id not in quantities:
+        return 0
+    sold_quantity = quantities[order_id]
+    if sold_quantity is not None:
+        return sold_quantity
+    # Exits saved before quantities were stored with the order ID.
+    return (
+        max(_int_input_value(row.get("exit_qty")), 0)
+        if _is_exited_status(row.get("holding_status"))
+        else 0
+    )
 
 
 def _order_source_applied_quantity(
@@ -1702,8 +2327,8 @@ def _order_source_applied_quantity(
             continue
         if transaction_type == "BUY":
             applied_quantity += max(_int_input_value(row.get("batch_qty")), 0)
-        elif _is_exited_status(row.get("holding_status")):
-            applied_quantity += max(_int_input_value(row.get("exit_qty")), 0)
+        else:
+            applied_quantity += _row_sold_quantity(row, order_id)
     return applied_quantity
 
 
@@ -1716,7 +2341,7 @@ def build_holdings_breakdown_order_suggestions(
     today = date.today()
 
     for order in orders:
-        if str(order.get("status") or "").upper().strip() != "COMPLETE":
+        if not is_holdings_order(order):
             continue
         if str(order.get("transaction_type") or "").upper().strip() != "SELL":
             continue
@@ -1843,47 +2468,51 @@ def _breakdown_identity_key(
     return f"SYMBOL:{symbol_key}" if symbol_key else ""
 
 
-def build_holdings_breakdown_reconciliation_suggestions(
+def _compare_breakdown_quantities(
     holdings_df: pd.DataFrame,
     holdings_breakdown_df: pd.DataFrame,
     sell_order_suggestions: pd.DataFrame | None = None,
-) -> pd.DataFrame:
-    if holdings_df is None:
-        return pd.DataFrame()
-
+    orders: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Compare breakdown and Kite quantities for every stock, allowing for today's trades."""
     sell_order_suggestions = (
-        sell_order_suggestions.copy()
-        if sell_order_suggestions is not None
-        else pd.DataFrame()
+        sell_order_suggestions if sell_order_suggestions is not None else pd.DataFrame()
     )
     symbol_to_isin, symbol_to_sector = _breakdown_identity_maps(
         holdings_df,
         holdings_breakdown_df,
     )
     actual_by_identity: dict[str, int] = {}
+    # None marks a Kite holding whose average price is unknown.
+    kite_invested: dict[str, float | None] = {}
     holding_by_identity: dict[str, dict[str, Any]] = {}
     for _, holding in holdings_df.iterrows():
         symbol = _normalized_symbol_value(holding.get("tradingsymbol"))
         identity = _breakdown_identity_key(symbol, holding.get("isin"), symbol_to_isin)
         quantity = _record_integer_value(holding.get("quantity"))
         t1_quantity = _record_integer_value(holding.get("t1_quantity")) or 0
-        mtf_value = holding.get("mtf")
-        mtf_quantity = (
-            _record_integer_value(mtf_value.get("quantity")) or 0
-            if isinstance(mtf_value, dict)
-            else 0
-        )
+        mtf_value = holding.get("mtf") if isinstance(holding.get("mtf"), dict) else {}
+        mtf_quantity = _record_integer_value(mtf_value.get("quantity")) or 0
         if not identity or (quantity is None and t1_quantity == 0 and mtf_quantity == 0):
             continue
+        delivery_quantity = (quantity or 0) + t1_quantity
         actual_by_identity[identity] = (
-            actual_by_identity.get(identity, 0)
-            + max((quantity or 0) + t1_quantity + mtf_quantity, 0)
+            actual_by_identity.get(identity, 0) + max(delivery_quantity + mtf_quantity, 0)
         )
+        average_price = _record_numeric_value(holding.get("average_price")) or 0
+        mtf_price = _record_numeric_value(mtf_value.get("average_price")) or average_price
+        invested = kite_invested.get(identity, 0.0)
+        if (delivery_quantity and average_price <= 0) or (mtf_quantity and mtf_price <= 0):
+            invested = None
+        if invested is not None:
+            invested += delivery_quantity * average_price + mtf_quantity * mtf_price
+        kite_invested[identity] = invested
         holding_by_identity[identity] = holding.to_dict()
 
     active_df = _active_breakdown_df(holdings_breakdown_df)
     batch_quantities: dict[str, int] = {}
     summary_quantities: dict[str, int] = {}
+    summary_invested: dict[str, float] = {}
     active_batches_by_identity: dict[str, list[pd.Series]] = {}
     for _, row in active_df.iterrows():
         identity = _breakdown_identity_key(row.get("symbol"), row.get("isin"), symbol_to_isin)
@@ -1900,6 +2529,9 @@ def build_holdings_breakdown_reconciliation_suggestions(
             summary_quantities[identity] = max(
                 summary_quantities.get(identity, 0),
                 max(_int_input_value(row.get("total_qty")), 0),
+            )
+            summary_invested[identity] = summary_quantities[identity] * _float_input_value(
+                row.get("buy_avg")
             )
 
     table_by_identity = {
@@ -1929,69 +2561,199 @@ def build_holdings_breakdown_reconciliation_suggestions(
                     planned_batch_exit_qty.get(batch_id, 0) + quantity
                 )
 
-    suggestions: list[dict[str, Any]] = []
-    identities = set(actual_by_identity) | set(table_by_identity)
-    for identity in sorted(identities):
-        symbol = ""
+    bought_today: dict[str, int] = {}
+    sold_today: dict[str, int] = {}
+    unsaved_buys: dict[str, int] = {}
+    order_symbols: dict[str, str] = {}
+    for event in _today_holdings_order_events(orders or []):
+        identity = _breakdown_identity_key(event["symbol"], None, symbol_to_isin)
+        order_symbols[identity] = event["symbol"]
+        traded = bought_today if event["side"] == "BUY" else sold_today
+        traded[identity] = traded.get(identity, 0) + event["quantity"]
+        if event["side"] == "BUY" and not _order_source_applied_quantity(
+            holdings_breakdown_df, event["order_id"], "BUY"
+        ):
+            unsaved_buys[identity] = unsaved_buys.get(identity, 0) + event["quantity"]
+
+    breakdown_symbols: dict[str, str] = {}
+    for _, row in active_df.iterrows():
+        breakdown_symbols.setdefault(
+            _breakdown_identity_key(row.get("symbol"), row.get("isin"), symbol_to_isin),
+            _normalized_symbol_value(row.get("symbol")),
+        )
+
+    comparisons: list[dict[str, Any]] = []
+    for identity in sorted(set(actual_by_identity) | set(table_by_identity) | set(order_symbols)):
         holding = holding_by_identity.get(identity, {})
-        symbol = _normalized_symbol_value(holding.get("tradingsymbol"))
-        if not symbol:
-            symbol = next(
-                (
-                    _normalized_symbol_value(row.get("symbol"))
-                    for _, row in active_df.iterrows()
-                    if _breakdown_identity_key(
-                        row.get("symbol"),
-                        row.get("isin"),
-                        symbol_to_isin,
-                    ) == identity
-                ),
-                "",
-            )
+        symbol = (
+            _normalized_symbol_value(holding.get("tradingsymbol"))
+            or breakdown_symbols.get(identity, "")
+            or order_symbols.get(identity, "")
+        )
         if not symbol:
             continue
 
         table_quantity = table_by_identity.get(identity, 0)
-        pending_order_sell = order_sell_quantity.get(identity, 0)
-        expected_quantity = max(table_quantity - pending_order_sell, 0)
         actual_quantity = actual_by_identity.get(identity, 0)
-        difference = actual_quantity - expected_quantity
-        if difference == 0:
+        bought = bought_today.get(identity, 0)
+        sold = sold_today.get(identity, 0)
+        unsaved_quantity = unsaved_buys.get(identity, 0) - order_sell_quantity.get(identity, 0)
+        expected_quantity = max(table_quantity + unsaved_quantity, 0)
+        # Kite may not have moved today's trades into holdings yet, so accept either state.
+        settled_quantity = min(
+            (
+                actual_quantity,
+                actual_quantity + bought,
+                actual_quantity - sold,
+                actual_quantity + bought - sold,
+            ),
+            key=lambda quantity: abs(quantity - expected_quantity),
+        )
+        batches = active_batches_by_identity.get(identity, [])
+        comparisons.append(
+            {
+                "symbol": symbol,
+                "sector": symbol_to_sector.get(symbol, ""),
+                "holding": holding,
+                "batches": batches,
+                "planned_batch_exit_qty": planned_batch_exit_qty,
+                "table_quantity": table_quantity,
+                "actual_quantity": actual_quantity,
+                "bought": bought,
+                "sold": sold,
+                "has_unsaved_order": bool(
+                    unsaved_buys.get(identity) or order_sell_quantity.get(identity)
+                ),
+                "summary_differs": bool(batches)
+                and summary_quantities.get(identity, 0) != table_quantity,
+                "difference": settled_quantity - expected_quantity,
+                "kite_invested": kite_invested.get(identity),
+                "table_invested": (
+                    sum(
+                        _active_batch_exit_qty(row) * _float_input_value(row.get("batch_price"))
+                        for row in batches
+                    )
+                    if batches
+                    else summary_invested.get(identity, 0.0)
+                ),
+            }
+        )
+    return comparisons
+
+
+def build_holdings_comparison(
+    holdings_df: pd.DataFrame,
+    holdings_breakdown_df: pd.DataFrame,
+    orders: list[dict[str, Any]] | None = None,
+    sell_order_suggestions: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Return one row per stock with its breakdown and Kite quantities, differences first."""
+    rows: list[dict[str, Any]] = []
+    for item in _compare_breakdown_quantities(
+        holdings_df, holdings_breakdown_df, sell_order_suggestions, orders
+    ):
+        difference = item["difference"]
+        traded_today = bool(item["bought"] or item["sold"])
+        if not (item["table_quantity"] or item["actual_quantity"] or traded_today):
+            continue
+        if item["has_unsaved_order"]:
+            status = "Today's order needs review"
+            difference = item["actual_quantity"] - item["table_quantity"]
+        elif difference:
+            status = f"Kite has {abs(difference)} {'more' if difference > 0 else 'fewer'}"
+            if traded_today:
+                status += "; traded today, check again tomorrow"
+        elif item["summary_differs"]:
+            status = "Summary differs from batches"
+        elif item["actual_quantity"] != item["table_quantity"]:
+            status = "Matches after today's trades"
+        else:
+            status = "Matches"
+        rows.append(
+            {
+                "Symbol": item["symbol"],
+                "Breakdown Qty": item["table_quantity"],
+                "Kite Qty": item["actual_quantity"],
+                "Bought Today": item["bought"],
+                "Sold Today": item["sold"],
+                "Difference": difference,
+                "Status": status,
+            }
+        )
+    columns = [
+        "Symbol", "Breakdown Qty", "Kite Qty", "Bought Today",
+        "Sold Today", "Difference", "Status",
+    ]
+    comparison_df = pd.DataFrame(rows, columns=columns)
+    if comparison_df.empty:
+        return comparison_df
+    return (
+        comparison_df.assign(_matches=comparison_df["Status"].str.startswith("Matches"))
+        .sort_values(["_matches", "Symbol"], kind="stable")
+        .drop(columns="_matches")
+        .reset_index(drop=True)
+    )
+
+
+def _missing_shares_price(item: dict[str, Any]) -> float | None:
+    """Work out the price of shares missing from the breakdown from Kite's invested amount."""
+    if item["kite_invested"] is None:
+        return None
+    missing_invested = item["kite_invested"] - item["table_invested"]
+    # Kite rounds its average price, so ignore up to one paisa a share.
+    if abs(missing_invested) <= 0.01 * item["actual_quantity"]:
+        return 0.0
+    if missing_invested < 0:
+        return None
+    return round(missing_invested / item["difference"], 2)
+
+
+def build_holdings_breakdown_reconciliation_suggestions(
+    holdings_df: pd.DataFrame,
+    holdings_breakdown_df: pd.DataFrame,
+    sell_order_suggestions: pd.DataFrame | None = None,
+    orders: list[dict[str, Any]] | None = None,
+) -> pd.DataFrame:
+    if holdings_df is None:
+        return pd.DataFrame()
+
+    suggestions: list[dict[str, Any]] = []
+    for item in _compare_breakdown_quantities(
+        holdings_df, holdings_breakdown_df, sell_order_suggestions, orders
+    ):
+        symbol = item["symbol"]
+        difference = item["difference"]
+        # Today's trades can still be settling in Kite, so wait before suggesting a correction.
+        if difference == 0 or item["bought"] or item["sold"]:
             continue
 
         if difference > 0:
-            average_price = _record_numeric_value(holding.get("average_price"))
+            holding = item["holding"]
             delivery_qty = (_record_integer_value(holding.get("quantity")) or 0) + (
                 _record_integer_value(holding.get("t1_quantity")) or 0
             )
-            mtf_value = holding.get("mtf")
-            mtf_qty = (
-                _record_integer_value(mtf_value.get("quantity")) or 0
-                if isinstance(mtf_value, dict)
-                else 0
-            )
-            mtf_only = delivery_qty == 0 and mtf_qty > 0
-            if mtf_only:
-                average_price = (
-                    _record_numeric_value(mtf_value.get("average_price"))
-                    if isinstance(mtf_value, dict)
-                    else None
-                ) or average_price
+            price = _missing_shares_price(item)
+            if price is None:
+                price_note = "enter the buy price"
+            elif price == 0:
+                price_note = "no added cost in Kite, so tick Bonus? if these are bonus shares"
+            else:
+                price_note = "price worked out from Kite's average, please verify"
             suggestions.append(
                 {
                     "Symbol": symbol,
-                    "Sector": symbol_to_sector.get(symbol, ""),
+                    "Sector": item["sector"],
                     "Date": date.today(),
                     "Qty": difference,
-                    "Price": average_price,
+                    "Price": price,
                     "Exit?": False,
-                    "MTF?": mtf_only,
+                    "MTF?": delivery_qty == 0,
                     "Exit Date": None,
                     "Exit Qty": None,
                     "Exit Price": None,
                     "Source Order ID": "",
                     BREAKDOWN_SUGGESTION_COLUMN: (
-                        f"Kite has {difference} more share(s); verify the suggested buy"
+                        f"Kite has {difference} more share(s); {price_note}"
                     ),
                     BREAKDOWN_ORDER_QTY_COLUMN: None,
                     BREAKDOWN_ORDER_TIMESTAMP_COLUMN: "",
@@ -2002,10 +2764,10 @@ def build_holdings_breakdown_reconciliation_suggestions(
 
         exit_quantity = -difference
         remaining_batch_rows: list[pd.Series] = []
-        for batch in active_batches_by_identity.get(identity, []):
+        for batch in item["batches"]:
             batch_id = str(_row_id(batch) or "").strip()
             remaining_qty = max(
-                _active_batch_exit_qty(batch) - planned_batch_exit_qty.get(batch_id, 0),
+                _active_batch_exit_qty(batch) - item["planned_batch_exit_qty"].get(batch_id, 0),
                 0,
             )
             if remaining_qty <= 0:
@@ -2044,7 +2806,7 @@ def build_holdings_breakdown_reconciliation_suggestions(
             suggestions.append(
                 {
                     "Symbol": symbol,
-                    "Sector": symbol_to_sector.get(symbol, ""),
+                    "Sector": item["sector"],
                     "Date": date.today(),
                     "Qty": None,
                     "Price": None,
@@ -2716,6 +3478,25 @@ def update_holdings_breakdown_row(row_id: Any, record: dict[str, Any]) -> None:
         ) from exc
     except URLError as exc:
         raise RuntimeError(f"Supabase holdings update failed: {exc.reason}") from exc
+
+
+def delete_holdings_breakdown_row(row_id: Any) -> None:
+    if row_id is None or pd.isna(row_id) or not str(row_id).strip():
+        raise ValueError("A row ID is required to delete a breakdown row.")
+    supabase_url, supabase_key, table_name = _get_supabase_holdings_config()
+    encoded_table_name = quote(table_name, safe="")
+    endpoint = f"{supabase_url}/rest/v1/{encoded_table_name}?id=eq.{quote(str(row_id), safe='')}"
+    request = Request(endpoint, headers=_supabase_headers(supabase_key, write=True), method="DELETE")
+    try:
+        with urlopen(request, timeout=60) as response:
+            response.read()
+    except HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(
+            f"Supabase holdings delete failed - HTTP {exc.code}: {body or exc.reason}"
+        ) from exc
+    except URLError as exc:
+        raise RuntimeError(f"Supabase holdings delete failed: {exc.reason}") from exc
 
 
 def update_holdings_breakdown_rows_for_symbol(symbol: str, record: dict[str, Any]) -> None:

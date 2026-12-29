@@ -62,16 +62,19 @@ from getHldgBrk import (
     _refresh_holdings_breakdown_state_for_symbols,
     _render_add_holdings_breakdown_entries_form,
     _render_symbol_discrepancy_forms,
-    ORDER_SYNC_SKIPPED_SELLS_STATE_KEY,
-    _set_holdings_breakdown_state,
+    _style_pnl_columns,
     build_holdings_breakdown_order_suggestions,
     build_holdings_breakdown_reconciliation_suggestions,
+    build_holdings_comparison,
+    build_today_breakdown_changes,
     clean_holdings_breakdown_for_supabase,
+    display_breakdown_for_symbols,
     display_holdings_breakdown_df,
     display_exited_holdings_summary,
     enrich_holdings_breakdown_with_ltp,
-    load_active_holdings_breakdown_from_supabase,
     load_exited_holdings_breakdown_from_supabase,
+    order_breakdown_status,
+    render_breakdown_correction,
     upsert_holdings_breakdown_in_supabase,
     update_holdings_breakdown_from_orders,
 )
@@ -94,9 +97,8 @@ BUTTON_HOVER_COLOR = "#f2b766"
 BUTTON_TEXT_COLOR = "#1f2937"
 HOLDINGS_BREAKDOWN_ADD_MESSAGE_KEY = "holdings_breakdown_add_message"
 TODAY_ORDERS_STATE_KEY = "kite_today_orders"
-TODAY_ORDERS_DATE_STATE_KEY = "kite_today_orders_date"
 TODAY_ORDERS_ERROR_STATE_KEY = "kite_today_orders_error"
-TODAY_ORDERS_SYNC_ERROR_STATE_KEY = "kite_today_orders_sync_error"
+TODAY_ORDERS_NOTICES_STATE_KEY = "kite_today_orders_notices"
 
 PRICE_LADDER_EARLY_ENTRY_LABELS = (
     ("recent_pullback", "Recent pullback"),
@@ -1545,7 +1547,8 @@ def fetch_and_display_holdings():
             # )
             # _trigger_csv_download(df, st.session_state["kite_holdings_download_filename"])
             try:
-                _set_holdings_breakdown_state(load_active_holdings_breakdown_from_supabase())
+                # Exited rows carry the order IDs that show which sells are already saved.
+                _load_holdings_breakdown_state()
                 st.session_state.pop("kite_holdings_breakdown_error", None)
             except Exception as breakdown_exc:
                 st.session_state.pop(HOLDINGS_BREAKDOWN_DF_STATE_KEY, None)
@@ -2008,6 +2011,7 @@ def _today_orders_display_df(
                 "Trigger Price": order.get("trigger_price"),
                 "Validity": order.get("validity"),
                 "Database Match": symbol in database_symbols if symbol else False,
+                "Breakdown": order_breakdown_status(order, holdings_breakdown_df),
             }
         )
     return pd.DataFrame(display_rows)
@@ -2018,8 +2022,11 @@ def _is_today_order(order: dict[str, Any], today: str) -> bool:
     return not pd.isna(parsed_timestamp) and parsed_timestamp.date().isoformat() == today
 
 
-def _render_today_orders_for_breakdown() -> None:
+def _sync_today_orders_to_breakdown() -> None:
+    """Load today's completed Kite orders once and save them to the holdings breakdown."""
     today = datetime.now().date().isoformat()
+    st.session_state.pop(TODAY_ORDERS_ERROR_STATE_KEY, None)
+    st.session_state.pop(TODAY_ORDERS_NOTICES_STATE_KEY, None)
     try:
         orders_kite, _, _ = bootstrap_kite_app("Zerodha Holdings")
         complete_orders = [
@@ -2028,51 +2035,102 @@ def _render_today_orders_for_breakdown() -> None:
             if str(order.get("status") or "").upper().strip() == "COMPLETE"
             and _is_today_order(order, today)
         ]
-        st.session_state[TODAY_ORDERS_STATE_KEY] = complete_orders
-        st.session_state[TODAY_ORDERS_DATE_STATE_KEY] = today
-        st.session_state.pop(TODAY_ORDERS_ERROR_STATE_KEY, None)
     except Exception as exc:
-        st.session_state[TODAY_ORDERS_STATE_KEY] = []
+        st.session_state.pop(TODAY_ORDERS_STATE_KEY, None)
         st.session_state[TODAY_ORDERS_ERROR_STATE_KEY] = str(exc)
-    else:
-        try:
-            affected_symbols = update_holdings_breakdown_from_orders(complete_orders)
-            skipped_sell_messages = st.session_state.get(
-                ORDER_SYNC_SKIPPED_SELLS_STATE_KEY, []
-            )
-            for message in skipped_sell_messages:
-                st.warning(f"Order was not applied: {message}")
-            if affected_symbols:
-                _load_holdings_breakdown_state()
-                st.success(
-                    "Today's orders updated the holdings breakdown for "
-                    f"{len(affected_symbols)} symbol(s)."
-                )
-            elif not skipped_sell_messages:
-                st.info("Today's complete orders are already reflected in the holdings breakdown.")
-            st.session_state.pop(TODAY_ORDERS_SYNC_ERROR_STATE_KEY, None)
-        except Exception as exc:
-            st.session_state[TODAY_ORDERS_SYNC_ERROR_STATE_KEY] = str(exc)
+        return
 
+    st.session_state[TODAY_ORDERS_STATE_KEY] = complete_orders
+    affected_symbols, notices = update_holdings_breakdown_from_orders(
+        complete_orders,
+        st.session_state.get("ltp_by_symbol", {}),
+    )
+    if affected_symbols:
+        try:
+            _refresh_holdings_breakdown_state_for_symbols(affected_symbols)
+        except Exception as exc:
+            notices.append(f"Could not reload the updated breakdown: {exc}")
+    st.session_state[TODAY_ORDERS_NOTICES_STATE_KEY] = notices
+
+
+def _reload_kite_quantities(holdings_df: pd.DataFrame) -> pd.DataFrame:
+    """Reload Kite holdings so quantities, not only prices, are current."""
+    try:
+        kite, _, _ = bootstrap_kite_app("Zerodha Holdings")
+        fresh_df = pd.DataFrame(kite.holdings())
+    except Exception as exc:
+        if is_token_error(exc):
+            clear_auth_state()
+            st.error("Your session expired. Please login again to refresh holdings.")
+            st.rerun()
+        st.session_state.setdefault(TODAY_ORDERS_NOTICES_STATE_KEY, []).append(
+            f"Could not refresh Kite quantities, so earlier ones are shown: {exc}"
+        )
+        return holdings_df
+    if fresh_df.empty:
+        return holdings_df
+    st.session_state["kite_holdings_df"] = fresh_df
+    st.session_state["kite_holdings_token_rows"] = fresh_df.to_dict(orient="records")
+    return fresh_df
+
+
+def _render_breakdown_comparison(comparison_df: pd.DataFrame) -> None:
+    if comparison_df.empty:
+        return
+    mismatch_count = int((~comparison_df["Status"].str.startswith("Matches")).sum())
+    st.subheader("Breakdown vs Kite")
+    st.caption(
+        f"{mismatch_count} of {len(comparison_df)} stock(s) need attention."
+        if mismatch_count
+        else f"All {len(comparison_df)} stock(s) match."
+    )
+    st.dataframe(
+        comparison_df,
+        width="stretch",
+        height=_dataframe_height(len(comparison_df), max_rows=12),
+        hide_index=True,
+    )
+
+
+def _render_today_orders_for_breakdown() -> None:
     orders_error = st.session_state.get(TODAY_ORDERS_ERROR_STATE_KEY)
     if orders_error:
         st.warning(f"Could not load today's Kite orders: {orders_error}")
         return
+    if TODAY_ORDERS_STATE_KEY not in st.session_state:
+        st.info("Click Fetch Holdings to load today's orders and update the breakdown.")
+        return
 
-    sync_error = st.session_state.get(TODAY_ORDERS_SYNC_ERROR_STATE_KEY)
-    if sync_error:
-        st.warning(f"Could not update holdings breakdown from today's orders: {sync_error}")
+    for notice in st.session_state.get(TODAY_ORDERS_NOTICES_STATE_KEY, []):
+        st.warning(notice)
 
+    orders = st.session_state[TODAY_ORDERS_STATE_KEY]
     breakdown_df = _holdings_breakdown_state_df()
-    orders_df = _today_orders_display_df(
-        st.session_state.get(TODAY_ORDERS_STATE_KEY, []),
-        breakdown_df,
-    )
     st.subheader("Today's Kite Orders")
-    if orders_df.empty:
+    if not orders:
         st.info("No orders placed today.")
-    else:
-        st.dataframe(orders_df, width="stretch", hide_index=True)
+        return
+    st.dataframe(_today_orders_display_df(orders, breakdown_df), width="stretch", hide_index=True)
+
+    changes_df = build_today_breakdown_changes(orders, breakdown_df)
+    if changes_df.empty:
+        return
+    st.subheader("Today's Breakdown Changes")
+    st.dataframe(
+        _style_pnl_columns(changes_df),
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "Qty": st.column_config.NumberColumn("Qty", format="%d"),
+            "Batch Date": st.column_config.DateColumn("Batch Date"),
+        },
+    )
+    st.markdown("**Updated breakdown for these holdings**")
+    display_breakdown_for_symbols(
+        breakdown_df,
+        changes_df["Symbol"].unique().tolist(),
+        st.session_state.get("ltp_by_symbol", {}),
+    )
 
 
 if "access_token" not in st.session_state:
@@ -2191,8 +2249,10 @@ if selected_main_tab == "Holdings":
         if st.button(
             "Fetch Holdings",
             type="primary",
-            help="Fetch holdings and analytics using up to 2,000 daily Kite candles per ticker. Subsequent clicks refresh live prices.",
+            help="Save today's buys and sells to the breakdown, then fetch holdings and analytics using up to 2,000 daily Kite candles per ticker. Subsequent clicks sync orders and refresh live prices.",
         ):
+            with st.spinner("Syncing today's orders..."):
+                _sync_today_orders_to_breakdown()
             cached_holdings_df = st.session_state.get("kite_holdings_df")
             if cached_holdings_df is None:
                 with st.spinner("Fetching holdings and analytics..."):
@@ -2204,6 +2264,9 @@ if selected_main_tab == "Holdings":
                     else "Refreshing holdings from Kite..."
                 )
                 with st.spinner(spinner_text):
+                    if is_market_data_available():
+                        # The free plan reloads full holdings during the refresh itself.
+                        cached_holdings_df = _reload_kite_quantities(cached_holdings_df)
                     refresh_live_ltp_for_holdings(cached_holdings_df)
     #session state - kite_holdings_df, kite_holdings_download_filename, ltp_by_symbol
 
@@ -2369,6 +2432,31 @@ if selected_main_tab == "Holdings":
             holdings_breakdown_state_df = _holdings_breakdown_state_df()
             holding_symbols = _holding_symbol_options(kite_holdings_df, holdings_breakdown_state_df)
             kite_holding_symbols = set(_holding_symbol_options(kite_holdings_df))
+            today_orders = st.session_state.get(TODAY_ORDERS_STATE_KEY, [])
+            sell_order_suggestions = build_holdings_breakdown_order_suggestions(
+                today_orders,
+                holdings_breakdown_state_df,
+            )
+            comparison_df = build_holdings_comparison(
+                kite_holdings_df,
+                holdings_breakdown_state_df,
+                orders=today_orders,
+                sell_order_suggestions=sell_order_suggestions,
+            )
+            _render_breakdown_comparison(comparison_df)
+            render_breakdown_correction(
+                comparison_df,
+                kite_holdings_df,
+                holdings_breakdown_state_df,
+                build_holdings_breakdown_reconciliation_suggestions(
+                    kite_holdings_df,
+                    holdings_breakdown_state_df,
+                    sell_order_suggestions=sell_order_suggestions,
+                    orders=today_orders,
+                ),
+                today_orders,
+                st.session_state.get("ltp_by_symbol", {}),
+            )
             if not holding_symbols:
                 st.info("No holding symbols found.")
             else:
@@ -2404,54 +2492,17 @@ if selected_main_tab == "Holdings":
                 add_message = st.session_state.pop(HOLDINGS_BREAKDOWN_ADD_MESSAGE_KEY, None)
                 if add_message:
                     st.success(add_message)
-                sell_order_suggestions = build_holdings_breakdown_order_suggestions(
-                    st.session_state.get(TODAY_ORDERS_STATE_KEY, []),
-                    holdings_breakdown_state_df,
-                )
-                reconciliation_suggestions = build_holdings_breakdown_reconciliation_suggestions(
-                    kite_holdings_df,
-                    holdings_breakdown_state_df,
-                    sell_order_suggestions=sell_order_suggestions,
-                )
-                suggested_frames = [
-                    frame
-                    for frame in (sell_order_suggestions, reconciliation_suggestions)
-                    if not frame.empty
-                ]
-                suggested_entries = (
-                    pd.concat(suggested_frames, ignore_index=True)
-                    if suggested_frames
-                    else pd.DataFrame()
-                )
                 saved_breakdown_symbols: list[str] = []
-                if not suggested_entries.empty:
-                    suggestion_parts: list[str] = []
-                    if not sell_order_suggestions.empty:
-                        suggestion_parts.append(
-                            f"{len(sell_order_suggestions)} pending sell order row(s)"
-                        )
-                    if not reconciliation_suggestions.empty:
-                        reconciliation_symbols = sorted(
-                            {
-                                _normalized_symbol_value(symbol)
-                                for symbol in reconciliation_suggestions["Symbol"]
-                                if _normalized_symbol_value(symbol)
-                            }
-                        )
-                        suggestion_parts.append(
-                            f"{len(reconciliation_suggestions)} discrepancy row(s) across "
-                            f"{len(reconciliation_symbols)} symbol(s)"
-                        )
+                if not sell_order_suggestions.empty:
                     st.warning(
-                        "Review suggested breakdown updates below: "
-                        + " and ".join(suggestion_parts)
-                        + ". Verify prices/dates and click Save for each symbol."
+                        f"{len(sell_order_suggestions)} pending sell order row(s) need review below. "
+                        "Verify prices/dates and click Save for each symbol."
                     )
                     with st.expander("Verify Discrepancies", expanded=True):
                         try:
                             saved_breakdown_symbols.extend(
                                 _render_symbol_discrepancy_forms(
-                                    suggested_entries,
+                                    sell_order_suggestions,
                                     st.session_state.get("ltp_by_symbol", {}),
                                 )
                             )
