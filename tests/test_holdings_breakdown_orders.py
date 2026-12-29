@@ -791,20 +791,28 @@ class BreakdownEditorTests(unittest.TestCase):
     def test_unsaved_rows_survive_saving_another_row(self):
         edited = self.edit(2, Batch_Qty=8)
         edited.loc[edited["_row_id"].eq("4"), "Total Qty"] = 6
-        edited = edited[~edited["_row_id"].eq("3")]
-        new_row = {"Symbol": "XYZ", "Date": pd.Timestamp("2026-03-01"), "Batch Qty": 2, "Batch Price": 9.0}
-        edited = pd.concat([edited, pd.DataFrame([new_row])], ignore_index=True)
-        edits = getHldgBrk.collect_breakdown_row_edits(self.original, edited)
-        self.assertEqual(edits["changed"], {"2": {"Batch Qty": 8}, "4": {"Total Qty": 6}})
-        self.assertEqual(edits["deleted"], ["3"])
+        changes = getHldgBrk.collect_breakdown_row_edits(self.original, edited)
+        self.assertEqual(changes, {"2": {"Batch Qty": 8}, "4": {"Total Qty": 6}})
 
-        self.save(getHldgBrk.apply_breakdown_row_edit(self.original, "2", edits["changed"].pop("2")))
+        self.save(getHldgBrk.apply_breakdown_row_edit(self.original, "2", changes.pop("2")))
         self.assertEqual((self.row(2)["batch_qty"], self.row(4)["total_qty"]), (8, 4))
         self.original = getHldgBrk.build_breakdown_editor_rows(self.table.load())
-        restored = getHldgBrk.restore_breakdown_row_edits(self.original, edits)
-        self.assertEqual(getHldgBrk.collect_breakdown_row_edits(self.original, restored), edits)
-        self.save(getHldgBrk.apply_breakdown_row_edit(self.original, None, edits["added"][0]))
-        self.assertEqual(self.table.rows[-1]["total_qty"], 2)
+        restored = getHldgBrk.restore_breakdown_row_edits(self.original, changes)
+        self.assertEqual(getHldgBrk.collect_breakdown_row_edits(self.original, restored), changes)
+
+    def test_every_row_is_shown_once_with_exited_stocks_last(self):
+        self.use(
+            {**summary_row(0, holding_status="Exited"), "symbol": "AAA"},
+            {**batch_row(2, 5.0, holding_status="Exited", exit_qty=2, exit_price=6.0), "symbol": "AAA"},
+            summary_row(5, isin="IN1"),
+            {**batch_row(5, 100.0, isin="IN1"), "symbol": "ABC-GB"},
+            {**batch_row(1, 1.0), "symbol": "LONE"},
+        )
+        groups = getHldgBrk.group_breakdown_rows(self.original)
+        self.assertEqual(
+            [(symbol, len(summary), len(batches)) for symbol, summary, batches in groups],
+            [("ABC", 1, 1), ("LONE", 0, 1), ("AAA", 1, 1)],
+        )
 
     def test_new_trade_type_is_saved(self):
         self.save(self.edit(2, Trade_Type="Swing"))
